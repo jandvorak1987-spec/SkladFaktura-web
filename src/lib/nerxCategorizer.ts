@@ -1,3 +1,4 @@
+import { getAuthHeaders } from './authFetch';
 export interface NerxCategorizeInput {
   id: string;
   name: string;
@@ -75,7 +76,7 @@ export async function categorizeItemsViaNerx(
         wave.map(async (chunk) => {
           const res = await fetch('/api/nerx-categorize', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: await getAuthHeaders(),
             body: JSON.stringify({ items: chunk }),
           });
           const data = await res.json();

@@ -2,6 +2,7 @@
 // with 30-day in-memory TTL cache and Promise.allSettled parallel batching (concurrency limit 5).
 
 import { TTL_NERX_CATEGORY_MS, TtlCache } from '../server-lib/ttlCache.js';
+import { requireUser } from '../server-lib/authGuard.js';
 
 const COLOR_AND_NOISE_WORDS = new Set([
   'black', 'white', 'red', 'blue', 'green', 'pink', 'purple', 'brown', 'grey', 'gray',
@@ -334,6 +335,9 @@ export default async function handler(req, res) {
   if (req.method !== 'POST') {
     return res.status(405).json({ error: 'Method Not Allowed' });
   }
+
+  const user = await requireUser(req, res, { scope: 'nerx-categorize', maxPerMinute: 60 });
+  if (!user) return;
 
   try {
     const rawItems = Array.isArray(req.body?.items) ? req.body.items : [];

@@ -15,6 +15,7 @@ import {
   extractCandidateSupplierIco,
   isNonStockRecyclingFee,
 } from './server-lib/ttlCache.js';
+import { requireUser } from './server-lib/authGuard.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -323,6 +324,8 @@ async function startServer() {
   // 2. Official Fio Banka REST API Proxy
   // =========================================================================
   app.post('/api/fio-sync', async (req, res) => {
+    const authUser = await requireUser(req, res, { scope: 'fio-sync', maxPerMinute: 20 });
+    if (!authUser) return;
     const token = String(req.body?.apiToken || '').trim();
     const daysBack = Math.min(365, Math.max(1, Number(req.body?.daysBack || 30)));
     if (token.length < 10) {
@@ -540,6 +543,8 @@ async function startServer() {
   // 3. AI Smart Stock-In (Free-tier Gemini + Parallel ARES & CNB via Promise.all)
   // =========================================================================
   app.post('/api/ai-stock-import', async (req, res) => {
+    const authUser = await requireUser(req, res, { scope: 'ai-stock-import', maxPerMinute: 10 });
+    if (!authUser) return;
     try {
       const ai = getGeminiClient();
       const rawText = String(req.body?.rawText || '').trim();

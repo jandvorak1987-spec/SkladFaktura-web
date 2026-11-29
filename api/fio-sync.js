@@ -1,3 +1,5 @@
+import { requireUser } from '../server-lib/authGuard.js';
+
 function round2(n) {
   return Math.round(n * 100) / 100;
 }
@@ -25,6 +27,9 @@ export default async function handler(req, res) {
     res.status(405).json({ error: 'Metoda není povolena.' });
     return;
   }
+
+  const user = await requireUser(req, res, { scope: 'fio-sync', maxPerMinute: 20 });
+  if (!user) return;
 
   const body = parseBody(req.body);
   const token = String(body.apiToken || '').trim();

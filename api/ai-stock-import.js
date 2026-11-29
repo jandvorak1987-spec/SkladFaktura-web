@@ -2,6 +2,7 @@ import { GoogleGenAI, Type } from '@google/genai';
 import { fetchCnbRates } from './cnb-rates.js';
 import { lookupAresCompany } from './ares/[ico].js';
 import { extractCandidateSupplierIco, isNonStockRecyclingFee } from '../server-lib/ttlCache.js';
+import { requireUser } from '../server-lib/authGuard.js';
 
 // Strictly free-tier Gemini models only (zero paid models, no Google Search grounding)
 const PRIMARY_MODEL = 'gemini-4-hydrogen';
@@ -222,35 +223,24 @@ export default async function handler(req, res) {
     return;
   }
 
+  // Jen přihlášení uživatelé s ověřeným e-mailem (chrání placenou kvótu Gemini).
+  const user = await requireUser(req, res, { scope: 'ai-stock-import', maxPerMinute: 10 });
+  if (!user) return;
+
   try {
     const apiKey = findGeminiApiKey();
     if (!apiKey) {
+      // Diagnostiku (názvy proměnných prostředí) logujeme jen na serveru, klientovi ji neposíláme.
       const envName = process.env.VERCEL_ENV || process.env.NODE_ENV || 'production';
       const swappedKeyValue = Object.keys(process.env).some((k) => k.trim().startsWith('AIza'));
-      if (swappedKeyValue) {
-        res.status(500).json({
-          error:
-            'Na Vercelu máš pravděpodobně prohozený Key a Value: do pole Key napiš GEMINI_API_KEY a samotný klíč (AIza...) vlož do pole Value. Poté dej Save a Deployments → Redeploy.',
-        });
-        return;
-      }
-
-      const candidateNames = Object.keys(process.env).filter(
-        (k) =>
-          /gemini|google|api|key/i.test(k) &&
-          !k.startsWith('VERCEL_') &&
-          !k.startsWith('AWS_') &&
-          !k.startsWith('NODE_') &&
-          !k.startsWith('NPM_') &&
-          !k.trim().startsWith('AIza')
+      console.error(
+        `[ai-stock-import] GEMINI_API_KEY není nastaven v prostředí "${envName}".` +
+          (swappedKeyValue
+            ? ' Pravděpodobně je prohozený Key a Value ve Vercel Environment Variables.'
+            : '')
       );
-      const diag =
-        candidateNames.length > 0
-          ? ` (Nalezené podobné názvy proměnných: ${candidateNames.join(', ')})`
-          : ' (Na serveru zatím není uložena žádná proměnná s GEMINI / API_KEY.)';
-
       res.status(500).json({
-        error: `GEMINI_API_KEY není nastaven v prostředí "${envName}" na Vercelu.${diag} Přidej jej v projektu SkladFaktura-web → Settings → Environment Variables (zaškrtnout Production i Preview → Save) a poté udělej Deployments → Redeploy.`,
+        error: 'AI zpracování není na serveru nakonfigurováno. Kontaktujte správce aplikace.',
       });
       return;
     }

@@ -50,6 +50,7 @@ import type {
   Warehouse,
   Workspace,
 } from '../types';
+import { getAuthHeaders } from '../lib/authFetch';
 
 export interface ToastNotice {
   id: number;
@@ -472,7 +473,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     async (apiToken: string, daysBack = 30): Promise<ParsedBankTx[]> => {
       const res = await fetch('/api/fio-sync', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: await getAuthHeaders(),
         body: JSON.stringify({ apiToken, daysBack }),
       });
       const data = await res.json();
@@ -491,7 +492,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     }): Promise<ExtractedDeliveryNote> => {
       const res = await fetch('/api/ai-stock-import', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: await getAuthHeaders(),
         body: JSON.stringify(params),
       });
       const data = await res.json();
