@@ -33,6 +33,8 @@ import {
   type ArchivedExpenseAttachment,
 } from '../lib/expenseArchive';
 import {
+  bulkDeleteExpenses,
+  bulkUpdateExpenses,
   deleteExpenseRecord,
   EXPENSE_CATEGORIES,
   EXPENSE_DOC_TYPES,
@@ -41,6 +43,7 @@ import {
   isExpenseOverdue,
   markExpensePaidRecord,
   saveExpenseRecord,
+  type BulkExpensePatch,
   type SaveExpenseInput,
 } from '../lib/expenseService';
 import { formatCzk, formatDateCz, getCompanyPalette, round2, toIsoDate } from '../lib/format';
@@ -54,6 +57,11 @@ import type {
   VatCheckResult,
 } from '../types';
 import { ExpenseAttachmentModal } from './ExpenseAttachmentModal';
+import {
+  ExpenseBulkAttachModal,
+  ExpenseBulkDeleteModal,
+  ExpenseBulkEditModal,
+} from './ExpenseBulkModals';
 import { VatCheckPanel } from './VatCheckBadge';
 
 type StatusFilter = 'ALL' | 'UNPAID' | 'OVERDUE' | 'PAID';
@@ -161,6 +169,7 @@ export function ExpensesView({ initialFiles, onConsumeInitialFiles }: ExpensesVi
   const isdocInputRef = useRef<HTMLInputElement | null>(null);
   const rowAttachInputRef = useRef<HTMLInputElement | null>(null);
   const modalAttachInputRef = useRef<HTMLInputElement | null>(null);
+  const bulkAttachInputRef = useRef<HTMLInputElement | null>(null);
   const attachTargetExpenseRef = useRef<Expense | null>(null);
   const consumedFilesRef = useRef<File[] | null>(null);
 
@@ -182,6 +191,11 @@ export function ExpensesView({ initialFiles, onConsumeInitialFiles }: ExpensesVi
     null
   );
   const [zipBusy, setZipBusy] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [bulkEditOpen, setBulkEditOpen] = useState(false);
+  const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false);
+  const [bulkAttachFiles, setBulkAttachFiles] = useState<File[] | null>(null);
+  const [bulkBusy, setBulkBusy] = useState(false);
   const [saving, setSaving] = useState(false);
   const [extractingAi, setExtractingAi] = useState(false);
   const [extractProgress, setExtractProgress] = useState('');
@@ -316,6 +330,148 @@ export function ExpensesView({ initialFiles, onConsumeInitialFiles }: ExpensesVi
     [filtered, attachmentsMap]
   );
 
+  const selectedExpenses = useMemo(
+    () => companyExpenses.filter((e) => selectedIds.has(e.id)),
+    [companyExpenses, selectedIds]
+  );
+
+  const selectedWithAttachments = useMemo(
+    () =>
+      selectedExpenses
+        .map((exp) => ({ exp, att: attachmentsMap.get(exp.id) }))
+        .filter((x): x is { exp: Expense; att: ArchivedExpenseAttachment } => Boolean(x.att)),
+    [selectedExpenses, attachmentsMap]
+  );
+
+  const allFilteredSelected =
+    filtered.length > 0 && filtered.every((e) => selectedIds.has(e.id));
+
+  const toggleSelectOne = (id: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const toggleSelectAllFiltered = () => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (allFilteredSelected) {
+        filtered.forEach((e) => next.delete(e.id));
+      } else {
+        filtered.forEach((e) => next.add(e.id));
+      }
+      return next;
+    });
+  };
+
+  const handleBulkApplyEdit = async (patch: BulkExpensePatch) => {
+    if (!workspace || selectedExpenses.length === 0 || bulkBusy) return;
+    setBulkBusy(true);
+    try {
+      const { updated, savedToCloud } = await bulkUpdateExpenses(
+        workspace,
+        selectedExpenses,
+        patch,
+        expensesStorageMode === 'local'
+      );
+      if (!savedToCloud) {
+        const map = new Map(updated.map((e) => [e.id, e]));
+        setLocalExpensesState((prev) => prev.map((x) => map.get(x.id) || x));
+      }
+      setBulkEditOpen(false);
+      setSelectedIds(new Set());
+      notify(`Hromadně upraveno ${updated.length} nákladových dokladů.`);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Hromadná úprava nákladů selhala.', 'error');
+    } finally {
+      setBulkBusy(false);
+    }
+  };
+
+  const handleBulkQuickMarkPaid = async () => {
+    if (!workspace || selectedExpenses.length === 0 || bulkBusy) return;
+    const unpaid = selectedExpenses.filter((e) => e.status !== 'PAID');
+    if (unpaid.length === 0) {
+      notify('Všechny vybrané doklady jsou již označeny jako uhrazené.', 'info');
+      return;
+    }
+    setBulkBusy(true);
+    try {
+      const { updated, savedToCloud } = await bulkUpdateExpenses(
+        workspace,
+        unpaid,
+        { status: 'PAID', paidDate: toIsoDate() },
+        expensesStorageMode === 'local'
+      );
+      if (!savedToCloud) {
+        const map = new Map(updated.map((e) => [e.id, e]));
+        setLocalExpensesState((prev) => prev.map((x) => map.get(x.id) || x));
+      }
+      setSelectedIds(new Set());
+      notify(`Označeno ${updated.length} dokladů jako uhrazené.`);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Hromadné označení úhrady selhalo.', 'error');
+    } finally {
+      setBulkBusy(false);
+    }
+  };
+
+  const handleBulkConfirmDelete = async () => {
+    if (!workspace || selectedExpenses.length === 0 || bulkBusy) return;
+    setBulkBusy(true);
+    try {
+      const ids = selectedExpenses.map((e) => e.id);
+      const { savedToCloud } = await bulkDeleteExpenses(
+        workspace.id,
+        ids,
+        expensesStorageMode === 'local'
+      );
+      if (!savedToCloud) {
+        const idSet = new Set(ids);
+        setLocalExpensesState((prev) => prev.filter((x) => !idSet.has(x.id)));
+      }
+      await Promise.all(ids.map((id) => deleteExpenseAttachment(id).catch(() => {})));
+      setAttachmentTick((t) => t + 1);
+      setBulkDeleteOpen(false);
+      setSelectedIds(new Set());
+      notify(`Trvale smazáno ${ids.length} nákladových dokladů.`, 'info');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Hromadné smazání selhalo.', 'error');
+    } finally {
+      setBulkBusy(false);
+    }
+  };
+
+  const handleBulkAttachCommit = async (pairs: Array<{ expense: Expense; file: File }>) => {
+    if (!workspace || pairs.length === 0 || bulkBusy) return;
+    setBulkBusy(true);
+    try {
+      for (const { expense, file } of pairs) {
+        await saveExpenseAttachment({
+          expenseId: expense.id,
+          workspaceId: workspace.id,
+          companyId: expense.companyId,
+          documentNumber: expense.documentNumber || '',
+          supplierName: expense.supplierName || '',
+          fileName: file.name,
+          mimeType: file.type || 'application/octet-stream',
+          fileSize: file.size,
+          fileBlob: file,
+        });
+      }
+      setAttachmentTick((t) => t + 1);
+      setBulkAttachFiles(null);
+      notify(`Připojeno ${pairs.length} originálních souborů k uloženým nákladům.`);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Hromadné připojení souborů selhalo.', 'error');
+    } finally {
+      setBulkBusy(false);
+    }
+  };
+
   const handleAttachFileToExpense = async (exp: Expense, file: File) => {
     if (!workspace) return;
     try {
@@ -340,8 +496,10 @@ export function ExpensesView({ initialFiles, onConsumeInitialFiles }: ExpensesVi
     }
   };
 
-  const handleDownloadFilteredAttachmentsZip = async () => {
-    if (filteredWithAttachments.length === 0 || zipBusy) return;
+  const handleDownloadAttachmentsZip = async (
+    items: Array<{ exp: Expense; att: ArchivedExpenseAttachment }>
+  ) => {
+    if (items.length === 0 || zipBusy) return;
     setZipBusy(true);
     try {
       const entries: ZipEntryInput[] = [];
@@ -354,7 +512,7 @@ export function ExpensesView({ initialFiles, onConsumeInitialFiles }: ExpensesVi
           .replace(/_+/g, '_')
           .replace(/^_|_$/g, '');
 
-      for (const { exp, att } of filteredWithAttachments) {
+      for (const { exp, att } of items) {
         if (!att.fileBlob) continue;
         const buf = new Uint8Array(await att.fileBlob.arrayBuffer());
         const orig = sanitizePart(att.fileName || 'doklad.pdf');
@@ -896,7 +1054,7 @@ export function ExpensesView({ initialFiles, onConsumeInitialFiles }: ExpensesVi
             <button
               type="button"
               disabled={zipBusy}
-              onClick={handleDownloadFilteredAttachmentsZip}
+              onClick={() => handleDownloadAttachmentsZip(filteredWithAttachments)}
               className="inline-flex items-center gap-2 px-3.5 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg whitespace-nowrap disabled:opacity-60"
             >
               {zipBusy ? (
@@ -940,6 +1098,32 @@ export function ExpensesView({ initialFiles, onConsumeInitialFiles }: ExpensesVi
                 }}
                 className="hidden"
               />
+              <input
+                ref={bulkAttachInputRef}
+                type="file"
+                multiple
+                accept="image/*,.pdf,.isdoc,.xml"
+                onChange={(e) => {
+                  const files = Array.from(e.target.files || []);
+                  e.target.value = '';
+                  if (files.length > 0) {
+                    setBulkAttachFiles(files);
+                  }
+                }}
+                className="hidden"
+              />
+              {companyExpenses.length > 0 && (
+                <button
+                  type="button"
+                  disabled={bulkBusy}
+                  onClick={() => bulkAttachInputRef.current?.click()}
+                  title="Hromadně přiřadit PDF / fotky k již uloženým nákladům bez nutnosti je mazat"
+                  className="inline-flex items-center gap-2 px-3.5 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg whitespace-nowrap disabled:opacity-60"
+                >
+                  <Paperclip className="w-4 h-4" />
+                  Připojit k uloženým
+                </button>
+              )}
               <button
                 type="button"
                 disabled={extractingAi}
@@ -1505,6 +1689,69 @@ export function ExpensesView({ initialFiles, onConsumeInitialFiles }: ExpensesVi
         </div>
       </div>
 
+      {/* Bulk Action Bar */}
+      {selectedExpenses.length > 0 && (
+        <div className="bg-slate-900 text-white rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3 text-sm">
+            <span className="font-semibold tabular-nums">
+              Vybráno {selectedExpenses.length} dokladů
+            </span>
+            <button
+              type="button"
+              onClick={() => setSelectedIds(new Set())}
+              className="text-xs text-slate-300 hover:text-white underline underline-offset-2"
+            >
+              Zrušit výběr
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {selectedWithAttachments.length > 0 && (
+              <button
+                type="button"
+                disabled={zipBusy}
+                onClick={() => handleDownloadAttachmentsZip(selectedWithAttachments)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-900 bg-white hover:bg-slate-100 rounded-lg disabled:opacity-60"
+              >
+                <Archive className="w-3.5 h-3.5" />
+                Stáhnout přílohy (ZIP · {selectedWithAttachments.length})
+              </button>
+            )}
+            {!isReadOnlyAccountant && (
+              <>
+                <button
+                  type="button"
+                  disabled={bulkBusy}
+                  onClick={() => setBulkEditOpen(true)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-900 bg-white hover:bg-slate-100 rounded-lg disabled:opacity-60"
+                >
+                  <Edit3 className="w-3.5 h-3.5" />
+                  Hromadně upravit
+                </button>
+                <button
+                  type="button"
+                  disabled={bulkBusy}
+                  onClick={handleBulkQuickMarkPaid}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-emerald-950 bg-emerald-300 hover:bg-emerald-200 rounded-lg disabled:opacity-60"
+                >
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  Označit uhrazené
+                </button>
+                <button
+                  type="button"
+                  disabled={bulkBusy}
+                  onClick={() => setBulkDeleteOpen(true)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-red-600 hover:bg-red-700 rounded-lg disabled:opacity-60"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  Smazat ({selectedExpenses.length})
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Table */}
       <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
         {filtered.length === 0 ? (
@@ -1542,6 +1789,15 @@ export function ExpensesView({ initialFiles, onConsumeInitialFiles }: ExpensesVi
             <table className="w-full text-left border-collapse">
               <thead>
                 <tr className="border-b border-slate-200 bg-slate-50/70 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                  <th className="py-3 pl-4 pr-2 w-9">
+                    <input
+                      type="checkbox"
+                      checked={allFilteredSelected}
+                      onChange={toggleSelectAllFiltered}
+                      aria-label="Vybrat všechny zobrazené náklady"
+                      className="rounded border-slate-300 cursor-pointer"
+                    />
+                  </th>
                   <th className="py-3 px-4">Dodavatel / Popis</th>
                   <th className="py-3 px-4">Doklad / VS</th>
                   <th className="py-3 px-4">DUZP / Splatnost</th>
@@ -1555,8 +1811,21 @@ export function ExpensesView({ initialFiles, onConsumeInitialFiles }: ExpensesVi
                 {filtered.map((exp) => {
                   const overdue = isExpenseOverdue(exp);
                   const attachment = attachmentsMap.get(exp.id);
+                  const isSelected = selectedIds.has(exp.id);
                   return (
-                    <tr key={exp.id} className="hover:bg-slate-50/60">
+                    <tr
+                      key={exp.id}
+                      className={isSelected ? 'bg-slate-50' : 'hover:bg-slate-50/60'}
+                    >
+                      <td className="py-3 pl-4 pr-2 w-9">
+                        <input
+                          type="checkbox"
+                          checked={isSelected}
+                          onChange={() => toggleSelectOne(exp.id)}
+                          aria-label={`Vybrat ${exp.supplierName}`}
+                          className="rounded border-slate-300 cursor-pointer"
+                        />
+                      </td>
                       <td className="py-3 px-4 max-w-xs">
                         <p className="font-medium text-slate-900 truncate">{exp.supplierName}</p>
                         <p className="text-xs text-slate-500 truncate">
@@ -2158,6 +2427,40 @@ export function ExpensesView({ initialFiles, onConsumeInitialFiles }: ExpensesVi
           }
         }}
       />
+
+      {/* Modal: Bulk Edit Expenses */}
+      {bulkEditOpen && (
+        <ExpenseBulkEditModal
+          selectedCount={selectedExpenses.length}
+          accentColor={palette.primary}
+          busy={bulkBusy}
+          onClose={() => setBulkEditOpen(false)}
+          onApply={handleBulkApplyEdit}
+        />
+      )}
+
+      {/* Modal: Bulk Delete Expenses */}
+      {bulkDeleteOpen && (
+        <ExpenseBulkDeleteModal
+          selectedExpenses={selectedExpenses}
+          busy={bulkBusy}
+          onClose={() => setBulkDeleteOpen(false)}
+          onConfirm={handleBulkConfirmDelete}
+        />
+      )}
+
+      {/* Modal: Bulk Attach Original Files to Existing Expenses */}
+      {bulkAttachFiles && bulkAttachFiles.length > 0 && (
+        <ExpenseBulkAttachModal
+          files={bulkAttachFiles}
+          expenses={companyExpenses}
+          existingAttachmentIds={new Set(attachmentsMap.keys())}
+          accentColor={palette.primary}
+          busy={bulkBusy}
+          onClose={() => setBulkAttachFiles(null)}
+          onCommit={handleBulkAttachCommit}
+        />
+      )}
     </div>
   );
 }

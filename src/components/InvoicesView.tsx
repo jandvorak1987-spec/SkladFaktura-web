@@ -5,6 +5,7 @@ const LazyQRCodeSVG = lazy(() =>
 );
 import {
   AlertTriangle,
+  Archive,
   ArrowLeft,
   ArrowRightLeft,
   Ban,
@@ -37,15 +38,20 @@ import { useApp } from '../context/AppContext';
 import { QtyInput, parseQtyNumber } from './QtyInput';
 import { VatCheckPanel } from './VatCheckBadge';
 import { InvoiceEmailModal } from './InvoiceEmailModal';
+import { InvoiceBulkDeleteModal, InvoiceBulkEditModal } from './InvoiceBulkModals';
 import { QuickAiInvoiceBar } from './QuickAiInvoiceBar';
 import {
+  bulkDeleteInvoices,
+  bulkUpdateInvoices,
   cancelInvoice,
   deleteCancelledInvoice,
   editInvoice,
   issueInvoice,
   markInvoicePaid,
   updateInvoiceTemplate,
+  type BulkInvoicePatch,
 } from '../lib/firestoreService';
+import { buildZipBlob, downloadBlob, type ZipEntryInput } from '../lib/zipBuilder';
 import {
   addDaysIso,
   addMonthsIso,
@@ -825,6 +831,11 @@ export function InvoicesView({
   const [saving, setSaving] = useState(false);
   const [deleteConfirmInvoice, setDeleteConfirmInvoice] = useState<Invoice | null>(null);
   const [deletingInvoice, setDeletingInvoice] = useState(false);
+  const [selectedBulkIds, setSelectedBulkIds] = useState<Set<string>>(() => new Set());
+  const [bulkEditOpen, setBulkEditOpen] = useState(false);
+  const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false);
+  const [bulkBusy, setBulkBusy] = useState(false);
+  const [bulkZipBusy, setBulkZipBusy] = useState(false);
   const [fixingVatRounding, setFixingVatRounding] = useState(false);
   const [emailModalState, setEmailModalState] = useState<{
     invoice: Invoice;
@@ -1307,6 +1318,147 @@ export function InvoicesView({
       );
     });
   }, [companyInvoices, statusFilter, deferredSearch]);
+
+  const selectedBulkInvoices = useMemo(
+    () => companyInvoices.filter((inv) => selectedBulkIds.has(inv.id)),
+    [companyInvoices, selectedBulkIds]
+  );
+
+  const allFilteredInvoicesSelected =
+    filteredInvoices.length > 0 && filteredInvoices.every((inv) => selectedBulkIds.has(inv.id));
+
+  const toggleSelectInvoice = (id: string) => {
+    setSelectedBulkIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const toggleSelectAllFilteredInvoices = () => {
+    setSelectedBulkIds((prev) => {
+      const next = new Set(prev);
+      if (allFilteredInvoicesSelected) {
+        filteredInvoices.forEach((inv) => next.delete(inv.id));
+      } else {
+        filteredInvoices.forEach((inv) => next.add(inv.id));
+      }
+      return next;
+    });
+  };
+
+  const handleBulkApplyInvoiceEdit = async (patch: BulkInvoicePatch) => {
+    if (!workspace || selectedBulkInvoices.length === 0 || bulkBusy) return;
+    setBulkBusy(true);
+    try {
+      await bulkUpdateInvoices(workspace.id, selectedBulkInvoices, patch);
+      setBulkEditOpen(false);
+      setSelectedBulkIds(new Set());
+      notify(`Hromadně upraveno ${selectedBulkInvoices.length} faktur.`);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Hromadná úprava faktur selhala.', 'error');
+    } finally {
+      setBulkBusy(false);
+    }
+  };
+
+  const handleBulkMarkInvoicesPaid = async () => {
+    if (!workspace || selectedBulkInvoices.length === 0 || bulkBusy) return;
+    const targets = selectedBulkInvoices.filter(
+      (i) => i.status !== 'PAID' && i.status !== 'CANCELLED'
+    );
+    if (targets.length === 0) {
+      notify('Všechny vybrané faktury jsou již uhrazené nebo stornované.', 'info');
+      return;
+    }
+    setBulkBusy(true);
+    try {
+      await bulkUpdateInvoices(workspace.id, targets, { status: 'PAID', paidDate: toIsoDate() });
+      setSelectedBulkIds(new Set());
+      notify(`Označeno ${targets.length} faktur jako uhrazené.`);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Hromadné označení úhrady selhalo.', 'error');
+    } finally {
+      setBulkBusy(false);
+    }
+  };
+
+  const handleBulkCancelInvoices = async () => {
+    if (!workspace || selectedBulkInvoices.length === 0 || bulkBusy) return;
+    const targets = selectedBulkInvoices.filter((i) => i.status !== 'CANCELLED');
+    if (targets.length === 0) {
+      notify('Všechny vybrané faktury jsou již stornované.', 'info');
+      return;
+    }
+    setBulkBusy(true);
+    try {
+      await bulkUpdateInvoices(workspace.id, targets, { status: 'CANCELLED' });
+      setSelectedBulkIds(new Set());
+      notify(`Stornováno ${targets.length} dokladů.`, 'info');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Hromadné stornování selhalo.', 'error');
+    } finally {
+      setBulkBusy(false);
+    }
+  };
+
+  const handleBulkConfirmDeleteInvoices = async () => {
+    if (!workspace || selectedBulkInvoices.length === 0 || bulkBusy) return;
+    setBulkBusy(true);
+    try {
+      const ids = selectedBulkInvoices.map((i) => i.id);
+      await bulkDeleteInvoices(workspace.id, ids);
+      if (selectedInvoiceId && ids.includes(selectedInvoiceId)) {
+        setSelectedInvoiceId(null);
+      }
+      setBulkDeleteOpen(false);
+      setSelectedBulkIds(new Set());
+      notify(`Trvale smazáno ${ids.length} faktur.`, 'info');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Hromadné smazání faktur selhalo.', 'error');
+    } finally {
+      setBulkBusy(false);
+    }
+  };
+
+  const handleBulkDownloadInvoicesPdfZip = async () => {
+    if (!activeCompany || selectedBulkInvoices.length === 0 || bulkZipBusy) return;
+    setBulkZipBusy(true);
+    try {
+      const { generateInvoicePdfBytes } = await import('../lib/pdfExport');
+      const entries: ZipEntryInput[] = [];
+      const usedNames = new Set<string>();
+      const sanitize = (text: string) =>
+        (text || '')
+          .normalize('NFD')
+          .replace(/[\u0300-\u036f]/g, '')
+          .replace(/[^a-zA-Z0-9._-]+/g, '_')
+          .replace(/_+/g, '_')
+          .replace(/^_|_$/g, '');
+
+      for (const inv of selectedBulkInvoices) {
+        const pdfBytes = await generateInvoicePdfBytes(inv, activeCompany, palette);
+        const num = sanitize(inv.invoiceNumber || inv.id);
+        const client = sanitize(inv.clientName || 'odberatel').slice(0, 28);
+        let fileName = `${num}_${client}.pdf`;
+        let dup = 2;
+        while (usedNames.has(fileName)) {
+          fileName = `${num}_${client}_${dup++}.pdf`;
+        }
+        usedNames.add(fileName);
+        entries.push({ name: fileName, data: pdfBytes });
+      }
+
+      const zipBlob = buildZipBlob(entries);
+      downloadBlob(zipBlob, `faktury_pdf_${toIsoDate()}.zip`);
+      notify(`Staženo ${entries.length} faktur v ZIP archivu.`);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Vytvoření ZIP archivu selhalo.', 'error');
+    } finally {
+      setBulkZipBusy(false);
+    }
+  };
 
   const effectiveDraftVatPayer = (activeCompany?.vatPayer ?? true) && !reverseCharge;
   const draftTotals = useMemo(
@@ -2985,6 +3137,82 @@ export function InvoicesView({
         </div>
       </div>
 
+      {/* Bulk Action Bar */}
+      {selectedBulkInvoices.length > 0 && (
+        <div className="bg-slate-900 text-white rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3 text-sm">
+            <span className="font-semibold tabular-nums">
+              Vybráno {selectedBulkInvoices.length} faktur
+            </span>
+            <button
+              type="button"
+              onClick={() => setSelectedBulkIds(new Set())}
+              className="text-xs text-slate-300 hover:text-white underline underline-offset-2"
+            >
+              Zrušit výběr
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={bulkZipBusy}
+              onClick={handleBulkDownloadInvoicesPdfZip}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-900 bg-white hover:bg-slate-100 rounded-lg disabled:opacity-60"
+            >
+              {bulkZipBusy ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Archive className="w-3.5 h-3.5" />
+              )}
+              Stáhnout PDF (ZIP · {selectedBulkInvoices.length})
+            </button>
+            {!isReadOnlyAccountant && (
+              <>
+                <button
+                  type="button"
+                  disabled={bulkBusy}
+                  onClick={() => setBulkEditOpen(true)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-900 bg-white hover:bg-slate-100 rounded-lg disabled:opacity-60"
+                >
+                  <Edit3 className="w-3.5 h-3.5" />
+                  Hromadně upravit
+                </button>
+                <button
+                  type="button"
+                  disabled={bulkBusy}
+                  onClick={handleBulkMarkInvoicesPaid}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-emerald-950 bg-emerald-300 hover:bg-emerald-200 rounded-lg disabled:opacity-60"
+                >
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  Označit uhrazené
+                </button>
+                <button
+                  type="button"
+                  disabled={bulkBusy}
+                  onClick={handleBulkCancelInvoices}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-100 bg-slate-700 hover:bg-slate-600 rounded-lg disabled:opacity-60"
+                >
+                  <Ban className="w-3.5 h-3.5" />
+                  Stornovat
+                </button>
+                {isCurrentUserAdmin && (
+                  <button
+                    type="button"
+                    disabled={bulkBusy}
+                    onClick={() => setBulkDeleteOpen(true)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-red-600 hover:bg-red-700 rounded-lg disabled:opacity-60"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    Smazat ({selectedBulkInvoices.length})
+                  </button>
+                )}
+              </>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Invoices table */}
       <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
         {filteredInvoices.length === 0 ? (
@@ -3000,6 +3228,15 @@ export function InvoicesView({
             <table className="w-full text-left border-collapse">
               <thead>
                 <tr className="border-b border-slate-200 bg-slate-50/70 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                  <th className="py-3 pl-4 pr-2 w-9">
+                    <input
+                      type="checkbox"
+                      checked={allFilteredInvoicesSelected}
+                      onChange={toggleSelectAllFilteredInvoices}
+                      aria-label="Vybrat všechny zobrazené faktury"
+                      className="rounded border-slate-300 cursor-pointer"
+                    />
+                  </th>
                   <th className="py-3 px-4">Číslo / Typ</th>
                   <th className="py-3 px-4">Odběratel</th>
                   <th className="py-3 px-4">Vystaveno / Splatnost</th>
@@ -3028,6 +3265,7 @@ export function InvoicesView({
                           inventoryLookups.byName
                         )
                       : null;
+                  const isSelected = selectedBulkIds.has(inv.id);
                   return (
                     <tr
                       key={inv.id}
@@ -3036,8 +3274,20 @@ export function InvoicesView({
                         setDeliveryNoteMode(false);
                         setMode('DETAIL');
                       }}
-                      className="hover:bg-slate-50/80 cursor-pointer transition-colors"
+                      className={`${isSelected ? 'bg-slate-50' : 'hover:bg-slate-50/80'} cursor-pointer transition-colors`}
                     >
+                      <td
+                        className="py-3 pl-4 pr-2 w-9"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={isSelected}
+                          onChange={() => toggleSelectInvoice(inv.id)}
+                          aria-label={`Vybrat fakturu ${inv.invoiceNumber}`}
+                          className="rounded border-slate-300 cursor-pointer"
+                        />
+                      </td>
                       <td className="py-3 px-4 font-mono tabular-nums whitespace-nowrap">
                         <div className="flex items-center gap-1.5">
                           <span className="font-semibold text-slate-900">{inv.invoiceNumber}</span>
@@ -3214,6 +3464,23 @@ export function InvoicesView({
       </div>
       {deleteConfirmModal}
       {emailModalNode}
+      {bulkEditOpen && (
+        <InvoiceBulkEditModal
+          selectedCount={selectedBulkInvoices.length}
+          accentColor={palette.primary}
+          busy={bulkBusy}
+          onClose={() => setBulkEditOpen(false)}
+          onApply={handleBulkApplyInvoiceEdit}
+        />
+      )}
+      {bulkDeleteOpen && (
+        <InvoiceBulkDeleteModal
+          selectedInvoices={selectedBulkInvoices}
+          busy={bulkBusy}
+          onClose={() => setBulkDeleteOpen(false)}
+          onConfirm={handleBulkConfirmDeleteInvoices}
+        />
+      )}
     </div>
   );
 }

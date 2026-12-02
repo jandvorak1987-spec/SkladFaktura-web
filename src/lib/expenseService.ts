@@ -241,6 +241,170 @@ export async function deleteExpenseRecord(
   return { savedToCloud: false };
 }
 
+export interface BulkExpensePatch {
+  category?: ExpenseCategory;
+  documentType?: ExpenseDocumentType;
+  status?: ExpenseStatus;
+  paidDate?: string;
+  paymentMethod?: PaymentMethod;
+  vatRate?: number;
+  vatRecalcMode?: 'KEEP_TOTAL' | 'KEEP_NET';
+  deductibleVat?: boolean;
+  currency?: string;
+  exchangeRate?: number;
+  note?: string;
+  appendNote?: boolean;
+}
+
+export function applyBulkExpensePatch(exp: Expense, patch: BulkExpensePatch): Expense {
+  const next: Expense = { ...exp };
+
+  if (patch.category !== undefined) next.category = patch.category;
+  if (patch.documentType !== undefined) next.documentType = patch.documentType;
+  if (patch.paymentMethod !== undefined) next.paymentMethod = patch.paymentMethod;
+  if (patch.deductibleVat !== undefined) next.deductibleVat = patch.deductibleVat;
+
+  if (patch.status !== undefined) {
+    next.status = patch.status;
+    if (patch.status === 'PAID') {
+      next.paidDate = (patch.paidDate || exp.paidDate || toIsoDate()).slice(0, 20);
+    } else {
+      next.paidDate = '';
+    }
+  } else if (patch.paidDate !== undefined && next.status === 'PAID') {
+    next.paidDate = patch.paidDate.slice(0, 20);
+  }
+
+  if (patch.currency !== undefined) {
+    const cur = patch.currency.toUpperCase().slice(0, 10);
+    next.currency = cur;
+    next.exchangeRate = cur === 'CZK' ? 1 : Number(patch.exchangeRate || next.exchangeRate || 1);
+  } else if (patch.exchangeRate !== undefined && next.currency !== 'CZK') {
+    next.exchangeRate = Number(patch.exchangeRate || 1);
+  }
+
+  if (patch.vatRate !== undefined) {
+    const rate = patch.vatRate;
+    const mode = patch.vatRecalcMode || 'KEEP_TOTAL';
+    let net: number;
+    let vat: number;
+    let total: number;
+    if (mode === 'KEEP_NET') {
+      net = round2(exp.amountWithoutVat);
+      vat = rate > 0 ? round2(net * (rate / 100)) : 0;
+      total = round2(net + vat);
+    } else {
+      total = round2(exp.totalWithVat);
+      net = rate > 0 ? round2(total / (1 + rate / 100)) : total;
+      vat = round2(total - net);
+    }
+    next.vatRate = rate;
+    next.amountWithoutVat = net;
+    next.vatAmount = vat;
+    next.totalWithVat = total;
+    next.base21 = rate === 21 ? net : 0;
+    next.vat21 = rate === 21 ? vat : 0;
+    next.base12 = rate === 12 ? net : 0;
+    next.vat12 = rate === 12 ? vat : 0;
+    next.base0 = rate === 0 ? net : 0;
+  }
+
+  if (patch.note !== undefined) {
+    const trimmed = patch.note.trim();
+    if (patch.appendNote && exp.note?.trim()) {
+      next.note = `${exp.note.trim()} | ${trimmed}`.slice(0, 400);
+    } else {
+      next.note = trimmed.slice(0, 400);
+    }
+  }
+
+  return next;
+}
+
+export async function bulkUpdateExpenses(
+  workspace: Workspace,
+  targetExpenses: Expense[],
+  patch: BulkExpensePatch,
+  preferLocalFallback = false
+): Promise<{ updated: Expense[]; savedToCloud: boolean }> {
+  if (targetExpenses.length === 0) return { updated: [], savedToCloud: !preferLocalFallback };
+  const updated = targetExpenses.map((exp) => applyBulkExpensePatch(exp, patch));
+  const root = doc(db, 'workspaces', workspace.id);
+
+  if (!preferLocalFallback) {
+    try {
+      for (let i = 0; i < updated.length; i += 400) {
+        const batch = writeBatch(db);
+        updated.slice(i, i + 400).forEach((exp) => {
+          batch.update(doc(root, 'expenses', exp.id), {
+            category: exp.category,
+            documentType: exp.documentType,
+            paymentMethod: exp.paymentMethod,
+            status: exp.status,
+            paidDate: exp.paidDate || '',
+            currency: exp.currency || 'CZK',
+            exchangeRate: exp.currency === 'CZK' ? 1 : Number(exp.exchangeRate || 1),
+            amountWithoutVat: round2(exp.amountWithoutVat),
+            vatRate: exp.vatRate,
+            vatAmount: round2(exp.vatAmount),
+            totalWithVat: round2(exp.totalWithVat),
+            base21: round2(exp.base21 ?? 0),
+            vat21: round2(exp.vat21 ?? 0),
+            base12: round2(exp.base12 ?? 0),
+            vat12: round2(exp.vat12 ?? 0),
+            base0: round2(exp.base0 ?? 0),
+            deductibleVat: Boolean(exp.deductibleVat),
+            note: (exp.note || '').slice(0, 400),
+            updatedAt: serverTimestamp(),
+          });
+        });
+        await batch.commit();
+      }
+      return { updated, savedToCloud: true };
+    } catch (err) {
+      if (!isPermissionDenied(err)) throw err;
+    }
+  }
+
+  const updatedMap = new Map(updated.map((e) => [e.id, e]));
+  const current = loadLocalExpenses(workspace.id);
+  const next = current.map((e) => updatedMap.get(e.id) || e);
+  saveLocalExpenses(workspace.id, next);
+  return { updated, savedToCloud: false };
+}
+
+export async function bulkDeleteExpenses(
+  workspaceId: string,
+  expenseIds: string[],
+  preferLocalFallback = false
+): Promise<{ savedToCloud: boolean }> {
+  if (expenseIds.length === 0) return { savedToCloud: !preferLocalFallback };
+  const root = doc(db, 'workspaces', workspaceId);
+
+  if (!preferLocalFallback) {
+    try {
+      for (let i = 0; i < expenseIds.length; i += 400) {
+        const batch = writeBatch(db);
+        expenseIds.slice(i, i + 400).forEach((id) => {
+          batch.delete(doc(root, 'expenses', id));
+        });
+        await batch.commit();
+      }
+      return { savedToCloud: true };
+    } catch (err) {
+      if (!isPermissionDenied(err)) throw err;
+    }
+  }
+
+  const idSet = new Set(expenseIds);
+  const current = loadLocalExpenses(workspaceId);
+  saveLocalExpenses(
+    workspaceId,
+    current.filter((e) => !idSet.has(e.id))
+  );
+  return { savedToCloud: false };
+}
+
 /**
  * Pairs an outgoing (negative) bank transaction with an unpaid Expense record.
  */

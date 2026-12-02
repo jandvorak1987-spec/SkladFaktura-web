@@ -21,6 +21,7 @@ import type {
   Invoice,
   InvoiceDocumentType,
   InvoiceLineItem,
+  InvoiceStatus,
   InvoiceTemplateId,
   MovementType,
   ParsedBankTx,
@@ -33,6 +34,7 @@ import type {
 } from '../types';
 import { db, handleFirestoreError, OperationType } from './firebase';
 import {
+  addDaysIso,
   calculateInvoiceTotals,
   czechAccountToIban,
   formatCompanyAddress,
@@ -2510,6 +2512,106 @@ export async function markInvoicesExportedToPohoda(
     }
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `workspaces/${workspaceId}/invoices`);
+  }
+}
+
+export interface BulkInvoicePatch {
+  status?: InvoiceStatus;
+  paidDate?: string;
+  paymentMethod?: PaymentMethod;
+  dueDate?: string;
+  dueDateShiftDays?: number;
+  invoiceTemplate?: InvoiceTemplateId;
+  note?: string;
+  appendNote?: boolean;
+  exportedToPohoda?: boolean;
+}
+
+export async function bulkUpdateInvoices(
+  workspaceId: string,
+  targetInvoices: Invoice[],
+  patch: BulkInvoicePatch
+): Promise<void> {
+  if (targetInvoices.length === 0) return;
+  const root = wsRoot(workspaceId);
+  try {
+    for (let i = 0; i < targetInvoices.length; i += 400) {
+      const batch = writeBatch(db);
+      targetInvoices.slice(i, i + 400).forEach((inv) => {
+        const updates: Record<string, unknown> = {
+          updatedAt: serverTimestamp(),
+        };
+
+        if (patch.status !== undefined) {
+          updates.status = patch.status;
+          if (patch.status === 'PAID') {
+            updates.paidAmount = round2(inv.totalWithVat || 0);
+            updates.paidDate = (patch.paidDate || inv.paidDate || toIsoDate()).slice(0, 20);
+          } else if (patch.status === 'ISSUED') {
+            updates.paidAmount = 0;
+            updates.paidDate = '';
+          }
+        } else if (patch.paidDate !== undefined && inv.status === 'PAID') {
+          updates.paidDate = patch.paidDate.slice(0, 20);
+        }
+
+        if (patch.paymentMethod !== undefined) {
+          updates.paymentMethod = patch.paymentMethod;
+        }
+
+        if (patch.dueDate) {
+          updates.dueDate = patch.dueDate.slice(0, 20);
+        } else if (
+          patch.dueDateShiftDays !== undefined &&
+          Number.isFinite(patch.dueDateShiftDays) &&
+          patch.dueDateShiftDays !== 0
+        ) {
+          const baseDate = inv.dueDate || inv.issueDate || toIsoDate();
+          updates.dueDate = addDaysIso(baseDate, Math.round(patch.dueDateShiftDays)).slice(0, 20);
+        }
+
+        if (patch.invoiceTemplate !== undefined) {
+          updates.invoiceTemplate = patch.invoiceTemplate;
+        }
+
+        if (patch.exportedToPohoda !== undefined) {
+          updates.exportedToPohoda = patch.exportedToPohoda;
+        }
+
+        if (patch.note !== undefined) {
+          const trimmed = patch.note.trim();
+          if (patch.appendNote && inv.note?.trim()) {
+            updates.note = `${inv.note.trim()}\n${trimmed}`.slice(0, 1000);
+          } else {
+            updates.note = trimmed.slice(0, 1000);
+          }
+        }
+
+        batch.update(doc(root, 'invoices', inv.id), updates);
+      });
+      await batch.commit();
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `workspaces/${workspaceId}/invoices`);
+  }
+}
+
+export async function bulkDeleteInvoices(
+  workspaceId: string,
+  invoiceIds: string[]
+): Promise<void> {
+  if (invoiceIds.length === 0) return;
+  const root = wsRoot(workspaceId);
+  try {
+    for (let i = 0; i < invoiceIds.length; i += 400) {
+      const batch = writeBatch(db);
+      invoiceIds.slice(i, i + 400).forEach((id) => {
+        batch.delete(doc(root, 'invoices', id));
+      });
+      await batch.commit();
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `workspaces/${workspaceId}/invoices`);
   }
 }
 
