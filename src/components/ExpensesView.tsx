@@ -1,14 +1,18 @@
 import React, { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Archive,
   Building2,
   Camera,
   CheckCircle2,
   Cpu,
+  Download,
   Edit3,
+  Eye,
   FileCode2,
   Files,
   Loader2,
+  Paperclip,
   Plus,
   Receipt,
   RefreshCw,
@@ -21,6 +25,14 @@ import {
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import {
+  deleteExpenseAttachment,
+  downloadExpenseAttachment,
+  formatFileSize,
+  listExpenseAttachments,
+  saveExpenseAttachment,
+  type ArchivedExpenseAttachment,
+} from '../lib/expenseArchive';
+import {
   deleteExpenseRecord,
   EXPENSE_CATEGORIES,
   EXPENSE_DOC_TYPES,
@@ -32,6 +44,7 @@ import {
   type SaveExpenseInput,
 } from '../lib/expenseService';
 import { formatCzk, formatDateCz, getCompanyPalette, round2, toIsoDate } from '../lib/format';
+import { buildZipBlob, downloadBlob, type ZipEntryInput } from '../lib/zipBuilder';
 import type {
   Expense,
   ExpenseCategory,
@@ -40,6 +53,7 @@ import type {
   PaymentMethod,
   VatCheckResult,
 } from '../types';
+import { ExpenseAttachmentModal } from './ExpenseAttachmentModal';
 import { VatCheckPanel } from './VatCheckBadge';
 
 type StatusFilter = 'ALL' | 'UNPAID' | 'OVERDUE' | 'PAID';
@@ -145,6 +159,9 @@ export function ExpensesView({ initialFiles, onConsumeInitialFiles }: ExpensesVi
   const palette = getCompanyPalette(activeCompany?.accentIndex);
   const ocrInputRef = useRef<HTMLInputElement | null>(null);
   const isdocInputRef = useRef<HTMLInputElement | null>(null);
+  const rowAttachInputRef = useRef<HTMLInputElement | null>(null);
+  const modalAttachInputRef = useRef<HTMLInputElement | null>(null);
+  const attachTargetExpenseRef = useRef<Expense | null>(null);
   const consumedFilesRef = useRef<File[] | null>(null);
 
   const [search, setSearch] = useState('');
@@ -156,6 +173,15 @@ export function ExpensesView({ initialFiles, onConsumeInitialFiles }: ExpensesVi
   const [dragActive, setDragActive] = useState(false);
   const [form, setForm] = useState<SaveExpenseInput | null>(null);
   const [editingQueueId, setEditingQueueId] = useState<string | null>(null);
+  const [pendingAttachmentFile, setPendingAttachmentFile] = useState<File | null>(null);
+  const [attachmentsMap, setAttachmentsMap] = useState<Map<string, ArchivedExpenseAttachment>>(
+    () => new Map()
+  );
+  const [attachmentTick, setAttachmentTick] = useState(0);
+  const [previewAttachment, setPreviewAttachment] = useState<ArchivedExpenseAttachment | null>(
+    null
+  );
+  const [zipBusy, setZipBusy] = useState(false);
   const [saving, setSaving] = useState(false);
   const [extractingAi, setExtractingAi] = useState(false);
   const [extractProgress, setExtractProgress] = useState('');
@@ -167,6 +193,29 @@ export function ExpensesView({ initialFiles, onConsumeInitialFiles }: ExpensesVi
   const [aresBusy, setAresBusy] = useState(false);
   const [vatBusy, setVatBusy] = useState(false);
   const [vatResult, setVatResult] = useState<VatCheckResult | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!workspace?.id) {
+      setAttachmentsMap(new Map());
+      return;
+    }
+    listExpenseAttachments(workspace.id)
+      .then((rows) => {
+        if (cancelled) return;
+        const map = new Map<string, ArchivedExpenseAttachment>();
+        for (const r of rows) {
+          map.set(r.expenseId, r);
+        }
+        setAttachmentsMap(map);
+      })
+      .catch(() => {
+        if (!cancelled) setAttachmentsMap(new Map());
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [workspace?.id, attachmentTick]);
 
   const companyExpenses = useMemo(
     () => expenses.filter((e) => !activeCompany || e.companyId === activeCompany.id),
@@ -259,16 +308,99 @@ export function ExpensesView({ initialFiles, onConsumeInitialFiles }: ExpensesVi
     };
   };
 
+  const filteredWithAttachments = useMemo(
+    () =>
+      filtered
+        .map((exp) => ({ exp, att: attachmentsMap.get(exp.id) }))
+        .filter((x): x is { exp: Expense; att: ArchivedExpenseAttachment } => Boolean(x.att)),
+    [filtered, attachmentsMap]
+  );
+
+  const handleAttachFileToExpense = async (exp: Expense, file: File) => {
+    if (!workspace) return;
+    try {
+      const saved = await saveExpenseAttachment({
+        expenseId: exp.id,
+        workspaceId: workspace.id,
+        companyId: exp.companyId,
+        documentNumber: exp.documentNumber || '',
+        supplierName: exp.supplierName || '',
+        fileName: file.name,
+        mimeType: file.type || 'application/octet-stream',
+        fileSize: file.size,
+        fileBlob: file,
+      });
+      setAttachmentTick((t) => t + 1);
+      if (previewAttachment?.expenseId === exp.id) {
+        setPreviewAttachment(saved);
+      }
+      notify(`Soubor ${file.name} byl připojen k dokladu ${exp.documentNumber || exp.supplierName}.`);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Připojení souboru selhalo.', 'error');
+    }
+  };
+
+  const handleDownloadFilteredAttachmentsZip = async () => {
+    if (filteredWithAttachments.length === 0 || zipBusy) return;
+    setZipBusy(true);
+    try {
+      const entries: ZipEntryInput[] = [];
+      const usedNames = new Set<string>();
+      const sanitizePart = (text: string) =>
+        (text || '')
+          .normalize('NFD')
+          .replace(/[\u0300-\u036f]/g, '')
+          .replace(/[^a-zA-Z0-9._-]+/g, '_')
+          .replace(/_+/g, '_')
+          .replace(/^_|_$/g, '');
+
+      for (const { exp, att } of filteredWithAttachments) {
+        if (!att.fileBlob) continue;
+        const buf = new Uint8Array(await att.fileBlob.arrayBuffer());
+        const orig = sanitizePart(att.fileName || 'doklad.pdf');
+        const dateTag = sanitizePart(exp.issueDate || '');
+        const refTag = sanitizePart(exp.documentNumber || exp.supplierName || '').slice(0, 32);
+        const base =
+          orig && refTag && !orig.toLowerCase().includes(refTag.toLowerCase())
+            ? `${dateTag ? `${dateTag}_` : ''}${refTag}_${orig}`
+            : `${dateTag ? `${dateTag}_` : ''}${orig || 'doklad.pdf'}`;
+        let finalName = base;
+        let dup = 2;
+        while (usedNames.has(finalName)) {
+          finalName = `${dup++}_${base}`;
+        }
+        usedNames.add(finalName);
+        entries.push({ name: finalName, data: buf });
+      }
+
+      if (entries.length === 0) {
+        notify('Žádné přílohy ke stažení.', 'error');
+        return;
+      }
+
+      const zipBlob = buildZipBlob(entries);
+      const companyTag = sanitizePart(activeCompany?.name || 'naklady').slice(0, 24) || 'naklady';
+      downloadBlob(zipBlob, `naklady_doklady_${companyTag}_${toIsoDate()}.zip`);
+      notify(`Staženo ${entries.length} přiložených dokladů v ZIP archivu.`);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Vytvoření ZIP archivu selhalo.', 'error');
+    } finally {
+      setZipBusy(false);
+    }
+  };
+
   const openNewForm = () => {
     if (!activeCompany) return;
     setVatResult(null);
     setEditingQueueId(null);
+    setPendingAttachmentFile(null);
     setForm(emptyExpenseForm(activeCompany.id));
   };
 
   const openEditForm = (exp: Expense) => {
     setVatResult(null);
     setEditingQueueId(null);
+    setPendingAttachmentFile(null);
     setForm({ ...exp });
   };
 
@@ -383,6 +515,7 @@ export function ExpensesView({ initialFiles, onConsumeInitialFiles }: ExpensesVi
             (lbl) => setExtractProgress(lbl)
           );
           setEditingQueueId(null);
+          setPendingAttachmentFile(file);
           setForm(draft);
           notify(
             `Doklad načten (${sourceLabel}): ${draft.supplierName || file.name} (${formatCzk(draft.totalWithVat, draft.currency)})`
@@ -547,6 +680,17 @@ export function ExpensesView({ initialFiles, onConsumeInitialFiles }: ExpensesVi
           if (!res.savedToCloud) {
             newlySavedLocal.push(res.expense);
           }
+          await saveExpenseAttachment({
+            expenseId: res.expense.id,
+            workspaceId: workspace.id,
+            companyId: res.expense.companyId,
+            documentNumber: res.expense.documentNumber || '',
+            supplierName: res.expense.supplierName || '',
+            fileName: item.file.name,
+            mimeType: item.file.type || 'application/octet-stream',
+            fileSize: item.file.size,
+            fileBlob: item.file,
+          }).catch(() => {});
           savedIds.add(item.queueId);
         } catch {
           failed += 1;
@@ -562,11 +706,15 @@ export function ExpensesView({ initialFiles, onConsumeInitialFiles }: ExpensesVi
         });
       }
 
+      if (savedIds.size > 0) {
+        setAttachmentTick((t) => t + 1);
+      }
+
       setQueuedItems((prev) => prev.filter((q) => !savedIds.has(q.queueId)));
       notify(
         failed > 0
           ? `Uloženo ${savedIds.size} nákladových dokladů (${failed} se nepodařilo uložit).`
-          : `Hromadně uloženo ${savedIds.size} nákladových dokladů.`
+          : `Hromadně uloženo ${savedIds.size} nákladových dokladů včetně originálních souborů.`
       );
     } finally {
       setCommittingQueue(false);
@@ -654,7 +802,9 @@ export function ExpensesView({ initialFiles, onConsumeInitialFiles }: ExpensesVi
     try {
       const { expense, savedToCloud } = await saveExpenseRecord(
         workspace,
-        form,
+        pendingAttachmentFile && !form.sourceFileName
+          ? { ...form, sourceFileName: pendingAttachmentFile.name }
+          : form,
         expensesStorageMode === 'local'
       );
       if (!savedToCloud) {
@@ -664,8 +814,23 @@ export function ExpensesView({ initialFiles, onConsumeInitialFiles }: ExpensesVi
           )
         );
       }
+      if (pendingAttachmentFile) {
+        await saveExpenseAttachment({
+          expenseId: expense.id,
+          workspaceId: workspace.id,
+          companyId: expense.companyId,
+          documentNumber: expense.documentNumber || '',
+          supplierName: expense.supplierName || '',
+          fileName: pendingAttachmentFile.name,
+          mimeType: pendingAttachmentFile.type || 'application/octet-stream',
+          fileSize: pendingAttachmentFile.size,
+          fileBlob: pendingAttachmentFile,
+        }).catch(() => {});
+        setAttachmentTick((t) => t + 1);
+      }
       notify(form.id ? 'Nákladový doklad byl upraven.' : 'Nákladový doklad byl uložen.');
       setForm(null);
+      setPendingAttachmentFile(null);
       setVatResult(null);
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Uložení nákladu selhalo.', 'error');
@@ -704,6 +869,8 @@ export function ExpensesView({ initialFiles, onConsumeInitialFiles }: ExpensesVi
       if (!savedToCloud) {
         setLocalExpensesState((prev) => prev.filter((x) => x.id !== exp.id));
       }
+      await deleteExpenseAttachment(exp.id);
+      setAttachmentTick((t) => t + 1);
       notify('Nákladový doklad byl odstraněn.', 'info');
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Odstranění selhalo.', 'error');
@@ -724,57 +891,89 @@ export function ExpensesView({ initialFiles, onConsumeInitialFiles }: ExpensesVi
           </p>
         </div>
 
-        {!isReadOnlyAccountant && (
-          <div className="flex flex-wrap items-center gap-2">
-            <input
-              ref={ocrInputRef}
-              type="file"
-              multiple
-              accept="image/*,.pdf,.isdoc,.xml"
-              onChange={handleAiOcrUpload}
-              className="hidden"
-            />
-            <input
-              ref={isdocInputRef}
-              type="file"
-              multiple
-              accept=".isdoc,.xml"
-              onChange={handleIsdocUpload}
-              className="hidden"
-            />
+        <div className="flex flex-wrap items-center gap-2">
+          {filteredWithAttachments.length > 0 && (
             <button
               type="button"
-              disabled={extractingAi}
-              onClick={() => isdocInputRef.current?.click()}
+              disabled={zipBusy}
+              onClick={handleDownloadFilteredAttachmentsZip}
               className="inline-flex items-center gap-2 px-3.5 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg whitespace-nowrap disabled:opacity-60"
             >
-              <FileCode2 className="w-4 h-4" />
-              Import ISDOC
-            </button>
-            <button
-              type="button"
-              disabled={extractingAi}
-              onClick={() => ocrInputRef.current?.click()}
-              className="inline-flex items-center gap-2 px-3.5 py-2 text-sm font-medium text-slate-800 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg whitespace-nowrap disabled:opacity-60"
-            >
-              {extractingAi ? (
+              {zipBusy ? (
                 <Loader2 className="w-4 h-4 animate-spin" />
               ) : (
-                <Files className="w-4 h-4" />
+                <Archive className="w-4 h-4" />
               )}
-              {extractingAi ? 'Zpracovávám…' : 'Nahrát 1 nebo více faktur'}
+              Stáhnout přílohy (ZIP · {filteredWithAttachments.length})
             </button>
-            <button
-              type="button"
-              onClick={openNewForm}
-              style={{ backgroundColor: palette.primary }}
-              className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-white rounded-lg hover:opacity-95 whitespace-nowrap"
-            >
-              <Plus className="w-4 h-4" />
-              Nový náklad
-            </button>
-          </div>
-        )}
+          )}
+          {!isReadOnlyAccountant && (
+            <>
+              <input
+                ref={ocrInputRef}
+                type="file"
+                multiple
+                accept="image/*,.pdf,.isdoc,.xml"
+                onChange={handleAiOcrUpload}
+                className="hidden"
+              />
+              <input
+                ref={isdocInputRef}
+                type="file"
+                multiple
+                accept=".isdoc,.xml"
+                onChange={handleIsdocUpload}
+                className="hidden"
+              />
+              <input
+                ref={rowAttachInputRef}
+                type="file"
+                accept="image/*,.pdf,.isdoc,.xml"
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  e.target.value = '';
+                  const target = attachTargetExpenseRef.current;
+                  attachTargetExpenseRef.current = null;
+                  if (file && target) {
+                    void handleAttachFileToExpense(target, file);
+                  }
+                }}
+                className="hidden"
+              />
+              <button
+                type="button"
+                disabled={extractingAi}
+                onClick={() => isdocInputRef.current?.click()}
+                className="inline-flex items-center gap-2 px-3.5 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg whitespace-nowrap disabled:opacity-60"
+              >
+                <FileCode2 className="w-4 h-4" />
+                Import ISDOC
+              </button>
+              <button
+                type="button"
+                disabled={extractingAi}
+                onClick={() => ocrInputRef.current?.click()}
+                className="inline-flex items-center gap-2 px-3.5 py-2 text-sm font-medium text-slate-800 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg whitespace-nowrap disabled:opacity-60"
+              >
+                {extractingAi ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <Files className="w-4 h-4" />
+                )}
+                {extractingAi ? 'Zpracovávám…' : 'Nahrát 1 nebo více faktur'}
+              </button>
+              <button
+                type="button"
+                onClick={openNewForm}
+                style={{ backgroundColor: palette.primary }}
+                className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-white rounded-lg hover:opacity-95 whitespace-nowrap"
+              >
+                <Plus className="w-4 h-4" />
+                Nový náklad
+              </button>
+            </>
+          )}
+        </div>
       </div>
 
       {/* Bulk Upload Dropzone + Engine Switcher (Local vs Gemini AI) */}
@@ -1349,12 +1548,13 @@ export function ExpensesView({ initialFiles, onConsumeInitialFiles }: ExpensesVi
                   <th className="py-3 px-4 text-right">Bez DPH / DPH</th>
                   <th className="py-3 px-4 text-right">Celkem s DPH</th>
                   <th className="py-3 px-4">Stav</th>
-                  {!isReadOnlyAccountant && <th className="py-3 px-4 text-right">Akce</th>}
+                  <th className="py-3 px-4 text-right">Akce</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 text-sm">
                 {filtered.map((exp) => {
                   const overdue = isExpenseOverdue(exp);
+                  const attachment = attachmentsMap.get(exp.id);
                   return (
                     <tr key={exp.id} className="hover:bg-slate-50/60">
                       <td className="py-3 px-4 max-w-xs">
@@ -1402,39 +1602,76 @@ export function ExpensesView({ initialFiles, onConsumeInitialFiles }: ExpensesVi
                           <span className="text-amber-700 font-medium">Neuhrazeno</span>
                         )}
                       </td>
-                      {!isReadOnlyAccountant && (
-                        <td className="py-3 px-4 text-right whitespace-nowrap">
-                          <div className="inline-flex items-center gap-1">
-                            {exp.status === 'UNPAID' && (
+                      <td className="py-3 px-4 text-right whitespace-nowrap">
+                        <div className="inline-flex items-center gap-1">
+                          {attachment ? (
+                            <>
                               <button
                                 type="button"
-                                onClick={() => handleMarkPaid(exp)}
-                                title="Označit jako uhrazené"
-                                className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium text-emerald-800 bg-emerald-50 border border-emerald-200 hover:bg-emerald-100 rounded-md"
+                                onClick={() => setPreviewAttachment(attachment)}
+                                title={`Náhled: ${attachment.fileName}`}
+                                className="p-1.5 text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-md"
                               >
-                                <CheckCircle2 className="w-3.5 h-3.5" />
-                                Uhrazeno
+                                <Eye className="w-4 h-4" />
                               </button>
-                            )}
+                              <button
+                                type="button"
+                                onClick={() => downloadExpenseAttachment(attachment)}
+                                title={`Stáhnout ${attachment.fileName}`}
+                                className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 hover:text-slate-900 rounded-md"
+                              >
+                                <Download className="w-3.5 h-3.5" />
+                                Stáhnout
+                              </button>
+                            </>
+                          ) : (
+                            !isReadOnlyAccountant && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  attachTargetExpenseRef.current = exp;
+                                  rowAttachInputRef.current?.click();
+                                }}
+                                title="Připojit originální PDF / fotku dokladu"
+                                className="p-1.5 text-slate-400 hover:text-slate-700 hover:bg-slate-100 rounded-md"
+                              >
+                                <Paperclip className="w-4 h-4" />
+                              </button>
+                            )
+                          )}
+                          {!isReadOnlyAccountant && exp.status === 'UNPAID' && (
                             <button
                               type="button"
-                              onClick={() => openEditForm(exp)}
-                              className="p-1.5 text-slate-500 hover:text-slate-900 rounded-md"
-                              title="Upravit"
+                              onClick={() => handleMarkPaid(exp)}
+                              title="Označit jako uhrazené"
+                              className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium text-emerald-800 bg-emerald-50 border border-emerald-200 hover:bg-emerald-100 rounded-md"
                             >
-                              <Edit3 className="w-4 h-4" />
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                              Uhrazeno
                             </button>
-                            <button
-                              type="button"
-                              onClick={() => handleDelete(exp)}
-                              className="p-1.5 text-slate-400 hover:text-red-600 rounded-md"
-                              title="Odstranit"
-                            >
-                              <Trash2 className="w-4 h-4" />
-                            </button>
-                          </div>
-                        </td>
-                      )}
+                          )}
+                          {!isReadOnlyAccountant && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => openEditForm(exp)}
+                                className="p-1.5 text-slate-500 hover:text-slate-900 rounded-md"
+                                title="Upravit"
+                              >
+                                <Edit3 className="w-4 h-4" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleDelete(exp)}
+                                className="p-1.5 text-slate-400 hover:text-red-600 rounded-md"
+                                title="Odstranit"
+                              >
+                                <Trash2 className="w-4 h-4" />
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      </td>
                     </tr>
                   );
                 })}
@@ -1463,12 +1700,105 @@ export function ExpensesView({ initialFiles, onConsumeInitialFiles }: ExpensesVi
               </div>
               <button
                 type="button"
-                onClick={() => setForm(null)}
+                onClick={() => {
+                  setForm(null);
+                  setPendingAttachmentFile(null);
+                }}
                 className="p-1 text-slate-400 hover:text-slate-700"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
+
+            {/* Attached original document bar */}
+            {!editingQueueId && (() => {
+              const savedAtt = form.id ? attachmentsMap.get(form.id) : undefined;
+              return (
+                <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg text-xs">
+                  <input
+                    ref={modalAttachInputRef}
+                    type="file"
+                    accept="image/*,.pdf,.isdoc,.xml"
+                    className="hidden"
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      e.target.value = '';
+                      if (f) {
+                        setPendingAttachmentFile(f);
+                        setForm((prev) => (prev ? { ...prev, sourceFileName: f.name } : prev));
+                      }
+                    }}
+                  />
+                  {pendingAttachmentFile ? (
+                    <>
+                      <div className="flex items-center gap-2 min-w-0 text-slate-700">
+                        <Paperclip className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
+                        <span className="font-medium truncate">{pendingAttachmentFile.name}</span>
+                        <span className="text-slate-400 shrink-0 tabular-nums">
+                          ({formatFileSize(pendingAttachmentFile.size)} · uloží se k dokladu)
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => modalAttachInputRef.current?.click()}
+                        className="text-slate-600 hover:text-slate-900 font-medium"
+                      >
+                        Změnit soubor
+                      </button>
+                    </>
+                  ) : savedAtt ? (
+                    <>
+                      <div className="flex items-center gap-2 min-w-0 text-slate-700">
+                        <Paperclip className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
+                        <span className="font-medium truncate">{savedAtt.fileName}</span>
+                        <span className="text-slate-400 shrink-0 tabular-nums">
+                          ({formatFileSize(savedAtt.fileSize)})
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => setPreviewAttachment(savedAtt)}
+                          className="inline-flex items-center gap-1 px-2 py-1 text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 rounded-md font-medium"
+                        >
+                          <Eye className="w-3.5 h-3.5" />
+                          Náhled
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => downloadExpenseAttachment(savedAtt)}
+                          className="inline-flex items-center gap-1 px-2 py-1 text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 rounded-md font-medium"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          Stáhnout
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => modalAttachInputRef.current?.click()}
+                          className="text-slate-600 hover:text-slate-900 font-medium"
+                        >
+                          Nahradit
+                        </button>
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <span className="text-slate-500">
+                        K tomuto dokladu zatím není připojen originální soubor ke stažení.
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => modalAttachInputRef.current?.click()}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 rounded-md font-medium"
+                      >
+                        <Paperclip className="w-3.5 h-3.5" />
+                        Připojit PDF / fotku
+                      </button>
+                    </>
+                  )}
+                </div>
+              );
+            })()}
 
             {/* ARES + ADIS/VIES Lookup Bar */}
             <div className="bg-slate-50 border border-slate-200 rounded-lg p-3 grid grid-cols-1 sm:grid-cols-12 gap-2 items-end">
@@ -1794,7 +2124,10 @@ export function ExpensesView({ initialFiles, onConsumeInitialFiles }: ExpensesVi
             <div className="pt-3 border-t border-slate-100 flex items-center justify-end gap-2">
               <button
                 type="button"
-                onClick={() => setForm(null)}
+                onClick={() => {
+                  setForm(null);
+                  setPendingAttachmentFile(null);
+                }}
                 className="px-4 py-2 text-sm font-medium text-slate-600 hover:text-slate-900"
               >
                 Zrušit
@@ -1811,6 +2144,20 @@ export function ExpensesView({ initialFiles, onConsumeInitialFiles }: ExpensesVi
           </form>
         </div>
       )}
+
+      {/* Modal: Preview & Download Attached Document */}
+      <ExpenseAttachmentModal
+        attachment={previewAttachment}
+        onClose={() => setPreviewAttachment(null)}
+        readOnly={isReadOnlyAccountant}
+        onReplaceFile={(file) => {
+          if (!previewAttachment) return;
+          const target = companyExpenses.find((e) => e.id === previewAttachment.expenseId);
+          if (target) {
+            void handleAttachFileToExpense(target, file);
+          }
+        }}
+      />
     </div>
   );
 }

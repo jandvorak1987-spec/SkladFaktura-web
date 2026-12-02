@@ -12,6 +12,7 @@ import {
   X,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
+import { saveExpenseAttachment } from '../lib/expenseArchive';
 import { saveExpenseRecord, type SaveExpenseInput } from '../lib/expenseService';
 import { formatCzk, formatDateCz } from '../lib/format';
 import type { ParsedIsdocExpense } from '../lib/isdocAndTaxXml';
@@ -157,6 +158,17 @@ export function DashboardQuickDropzone({
           )
         );
       }
+      await saveExpenseAttachment({
+        expenseId: expense.id,
+        workspaceId: workspace.id,
+        companyId: expense.companyId,
+        documentNumber: expense.documentNumber || '',
+        supplierName: expense.supplierName || '',
+        fileName: pending.file.name,
+        mimeType: pending.file.type || 'application/xml',
+        fileSize: pending.file.size,
+        fileBlob: pending.file,
+      }).catch(() => {});
       notify(
         `ISDOC doklad ${pending.parsed.documentNumber || pending.parsed.supplierName} uložen do Nákladů.`
       );

@@ -188,7 +188,7 @@ export function InvoiceEmailModal({
 
       if (attachPdf && company) {
         const { generateInvoicePdfBytes } = await import('../lib/pdfExport');
-        const pdfBytes = generateInvoicePdfBytes(invoice, company, palette);
+        const pdfBytes = await generateInvoicePdfBytes(invoice, company, palette);
         attachments.push({
           filename: `${invoice.invoiceNumber}.pdf`,
           contentBase64: uint8ToBase64(pdfBytes),
@@ -247,7 +247,7 @@ export function InvoiceEmailModal({
       if (attachPdf && company) {
         const { downloadPdfBytes, generateInvoicePdfBytes } = await import('../lib/pdfExport');
         downloadPdfBytes(
-          generateInvoicePdfBytes(invoice, company, palette),
+          await generateInvoicePdfBytes(invoice, company, palette),
           `${invoice.invoiceNumber}.pdf`
         );
       }

@@ -9,6 +9,7 @@ import {
   toIsoDate,
 } from './format';
 import type { CashbookEntry } from './pdfExport';
+import { listExpenseAttachments } from './expenseArchive';
 import { listArchivedStockInDocuments } from './stockInArchive';
 import type { ZipEntryInput } from './zipBuilder';
 
@@ -248,7 +249,7 @@ export async function generateAndDownloadMonthlyAccountantPack(params: {
     data: '\uFEFF' + [receiptHeaders.join(';'), ...receiptRows].join('\r\n'),
   });
 
-  // 2b. Received Supplier Invoices & Operating Expenses CSV
+  // 2b. Received Supplier Invoices & Operating Expenses CSV + archived original files
   const monthExpenses = expenses
     .filter(
       (exp) =>
@@ -257,6 +258,29 @@ export async function generateAndDownloadMonthlyAccountantPack(params: {
         getMonthKeyFromDate(exp.taxDate || exp.issueDate) === monthKey
     )
     .sort((a, b) => (a.issueDate || '').localeCompare(b.issueDate || ''));
+
+  const expenseAttachments = await listExpenseAttachments(workspaceId);
+  const expenseAttMap = new Map(expenseAttachments.map((a) => [a.expenseId, a]));
+  for (const exp of monthExpenses) {
+    const att = expenseAttMap.get(exp.id);
+    if (!att?.fileBlob) continue;
+    const buf = new Uint8Array(await att.fileBlob.arrayBuffer());
+    const origName = sanitizeFilePart(att.fileName || '');
+    const docTag = sanitizeFilePart(exp.documentNumber || exp.supplierName || 'naklad').slice(0, 32);
+    const base =
+      origName || `${docTag}_${exp.issueDate || monthKey}.pdf`;
+    let finalName = base;
+    let dup = 2;
+    while (usedArchNames.has(finalName)) {
+      finalName = `${dup++}_${base}`;
+    }
+    usedArchNames.add(finalName);
+    entries.push({
+      name: `02_Prijate_doklady/${finalName}`,
+      data: buf,
+    });
+    receivedArchiveFilesCount += 1;
+  }
 
   let totalInputVatCzk = 0;
   for (const exp of monthExpenses) {
