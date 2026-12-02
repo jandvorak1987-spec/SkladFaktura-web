@@ -16,6 +16,7 @@ import {
   Copy,
   Download,
   Edit3,
+  FileCode2,
   FileMinus2,
   FilePlus2,
   FileText,
@@ -34,13 +35,15 @@ import {
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { QtyInput, parseQtyNumber } from './QtyInput';
+import { VatCheckPanel } from './VatCheckBadge';
+import { InvoiceEmailModal } from './InvoiceEmailModal';
+import { QuickAiInvoiceBar } from './QuickAiInvoiceBar';
 import {
   cancelInvoice,
   deleteCancelledInvoice,
   editInvoice,
   issueInvoice,
   markInvoicePaid,
-  recordInvoiceEmailAction,
   updateInvoiceTemplate,
 } from '../lib/firestoreService';
 import {
@@ -51,6 +54,7 @@ import {
   computeInvoiceProfitStats,
   czechAccountToIban,
   daysUntilDue,
+  downloadTextFile,
   formatCzk,
   formatDateCz,
   formatQty,
@@ -66,6 +70,7 @@ import {
 } from '../lib/format';
 import {
   INVOICE_TEMPLATES,
+  type AiInvoiceDraft,
   type Client,
   type Company,
   type CompanyBrandPalette,
@@ -76,12 +81,15 @@ import {
   type InvoiceTemplateId,
   type PaymentMethod,
   type RecurringInterval,
+  type VatCheckResult,
 } from '../types';
 
 interface InvoicesViewProps {
   initialCreateTrigger?: number;
   prefillClient?: Client | null;
   onClearPrefillClient?: () => void;
+  initialAiDraft?: AiInvoiceDraft | null;
+  onConsumeAiDraft?: () => void;
 }
 
 type StatusFilter = 'ALL' | InvoiceStatus | 'OVERDUE' | 'RECURRING' | 'NON_TAX' | 'SIMPLIFIED';
@@ -753,6 +761,8 @@ export function InvoicesView({
   initialCreateTrigger = 0,
   prefillClient = null,
   onClearPrefillClient,
+  initialAiDraft = null,
+  onConsumeAiDraft,
 }: InvoicesViewProps) {
   const {
     workspace,
@@ -764,6 +774,7 @@ export function InvoicesView({
     clients,
     invoices,
     lookupAres,
+    checkVatDic,
     notify,
   } = useApp();
 
@@ -809,10 +820,16 @@ export function InvoicesView({
 
   const [items, setItems] = useState<InvoiceLineItem[]>([]);
   const [aresBusy, setAresBusy] = useState(false);
+  const [vatBusy, setVatBusy] = useState(false);
+  const [clientVatResult, setClientVatResult] = useState<VatCheckResult | null>(null);
   const [saving, setSaving] = useState(false);
   const [deleteConfirmInvoice, setDeleteConfirmInvoice] = useState<Invoice | null>(null);
   const [deletingInvoice, setDeletingInvoice] = useState(false);
   const [fixingVatRounding, setFixingVatRounding] = useState(false);
+  const [emailModalState, setEmailModalState] = useState<{
+    invoice: Invoice;
+    isReminder: boolean;
+  } | null>(null);
 
   const accessibleItems = useMemo(() => {
     const whIds = new Set(accessibleWarehouses.map((w) => w.id));
@@ -1126,6 +1143,114 @@ export function InvoicesView({
     setMode('EDIT');
   };
 
+  const applyAiInvoiceDraft = (draft: AiInvoiceDraft) => {
+    if (isReadOnlyAccountant) return;
+    const docType: InvoiceDocumentType = draft.documentType || 'INVOICE';
+    const nextNum = suggestNumberForType(docType);
+    const today = toIsoDate();
+    const issue = draft.issueDate || today;
+    const due = draft.dueDate || (docType === 'SIMPLIFIED' ? issue : addDaysIso(issue, 14));
+    const cur = (draft.currency || 'CZK').toUpperCase();
+    const fx = cur === 'CZK' ? 1 : draft.exchangeRate > 0 ? draft.exchangeRate : 1;
+    const isRc = Boolean(draft.reverseCharge) && (activeCompany?.vatPayer ?? true);
+
+    setDocumentType(docType);
+    setInvoiceNumber(nextNum);
+    setVariableSymbol(nextNum.replace(/\D/g, ''));
+    setIssueDate(issue);
+    setTaxDate(issue);
+    setDueDate(due);
+    setPaymentMethod(draft.paymentMethod || (docType === 'SIMPLIFIED' ? 'CASH' : 'BANK_TRANSFER'));
+    setInvoiceTemplate(activeCompany?.invoiceTemplate || 'CLASSIC');
+    setCurrency(cur);
+    setExchangeRate(String(fx));
+    setCnbDate('');
+    setReverseCharge(isRc);
+    setLegalNotice(isRc ? REVERSE_CHARGE_LEGAL_TEXT : '');
+    setRelatedInvoiceNumber('');
+    setRecurringInterval('NONE');
+    setMarkPaidImmediately(docType === 'SIMPLIFIED');
+    setNote(draft.note || '');
+
+    const matchedClient =
+      clients.find((c) => draft.matchedClientId && c.id === draft.matchedClientId) ||
+      clients.find((c) => draft.clientIco && c.ico.replace(/\D/g, '') === draft.clientIco.replace(/\D/g, '')) ||
+      null;
+
+    if (matchedClient) {
+      setClientId(matchedClient.id);
+      setClientName(matchedClient.name);
+      setClientIco(matchedClient.ico);
+      setClientDic(matchedClient.dic);
+      setClientStreet(matchedClient.street);
+      setClientCity(matchedClient.city);
+      setClientZip(matchedClient.zip);
+      setClientEmail(matchedClient.email || draft.clientEmail || '');
+    } else {
+      setClientId('');
+      setClientName(
+        draft.clientName || (docType === 'SIMPLIFIED' ? 'Konečný zákazník (Prodejka)' : '')
+      );
+      setClientIco(draft.clientIco || '');
+      setClientDic(draft.clientDic || '');
+      setClientStreet(draft.clientStreet || '');
+      setClientCity(draft.clientCity || '');
+      setClientZip(draft.clientZip || '');
+      setClientEmail(draft.clientEmail || '');
+    }
+
+    const nextItems: InvoiceLineItem[] =
+      Array.isArray(draft.items) && draft.items.length > 0
+        ? draft.items.map((line) => ({
+            inventoryItemId: line.inventoryItemId || '',
+            warehouseId: line.warehouseId || '',
+            sku: line.sku || '',
+            name: line.name || '',
+            quantity: line.quantity > 0 ? line.quantity : 1,
+            unit: line.unit || 'ks',
+            unitPrice: Number(line.unitPrice || 0),
+            vatRate: activeCompany?.vatPayer && !isRc ? Number(line.vatRate ?? 21) : 0,
+            discountPercent: Number(line.discountPercent || 0),
+          }))
+        : [
+            {
+              inventoryItemId: '',
+              warehouseId: '',
+              sku: '',
+              name: '',
+              quantity: 1,
+              unit: 'ks',
+              unitPrice: 0,
+              vatRate: activeCompany?.vatPayer && !isRc ? 21 : 0,
+              discountPercent: 0,
+            },
+          ];
+
+    setItems(nextItems);
+    const hasStockItems = nextItems.some((l) => Boolean(l.inventoryItemId));
+    setDeductFromStock(
+      hasStockItems || docType === 'INVOICE' || docType === 'CREDIT_NOTE' || docType === 'SIMPLIFIED'
+    );
+    setClientVatResult(null);
+    setEditingInvoice(null);
+    setDeliveryNoteMode(false);
+    setMode('CREATE');
+
+    const resolvedDic = matchedClient?.dic || draft.clientDic || '';
+    if (resolvedDic) {
+      checkVatDic(resolvedDic)
+        .then((res) => setClientVatResult(res))
+        .catch(() => {});
+    }
+
+    const targetLabel = matchedClient?.name || draft.clientName || 'nového odběratele';
+    notify(
+      `AI připravilo návrh dokladu pro ${targetLabel} (${nextItems.length} ${
+        nextItems.length === 1 ? 'položka' : nextItems.length < 5 ? 'položky' : 'položek'
+      })${draft.aresEnriched ? ' + doplněno z ARES' : ''}. Zkontrolujte a vystavte.`
+    );
+  };
+
   useEffect(() => {
     if (initialCreateTrigger > 0) {
       startNewInvoice(prefillClient);
@@ -1133,6 +1258,14 @@ export function InvoicesView({
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initialCreateTrigger]);
+
+  useEffect(() => {
+    if (initialAiDraft) {
+      applyAiInvoiceDraft(initialAiDraft);
+      onConsumeAiDraft?.();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialAiDraft]);
 
   const filteredInvoices = useMemo(() => {
     const q = deferredSearch.trim().toLowerCase();
@@ -1204,6 +1337,28 @@ export function InvoicesView({
     setClientEmail(c.email || '');
   };
 
+  const runClientVatCheck = async (dicInput: string) => {
+    const clean = dicInput.replace(/\s+/g, '').toUpperCase();
+    if (!/^[A-Z]{2}[A-Z0-9]{2,14}$/.test(clean)) {
+      notify('Zadejte platné DIČ odběratele (např. CZ27082440).', 'error');
+      return;
+    }
+    setVatBusy(true);
+    try {
+      const res = await checkVatDic(clean);
+      setClientVatResult(res);
+      if (res.adis?.status === 'UNRELIABLE') {
+        notify(`POZOR: Odběratel ${clean} je NESPOLEHLIVÝ PLÁTCE DPH!`, 'error');
+      } else if (res.adis?.status === 'RELIABLE' || res.vies?.valid) {
+        notify(`DIČ odběratele ${clean} ověřeno v ADIS / VIES.`);
+      }
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Lustrace DIČ selhala.', 'error');
+    } finally {
+      setVatBusy(false);
+    }
+  };
+
   const handleInlineAres = async () => {
     const clean = clientIco.replace(/\D/g, '');
     if (clean.length !== 8) {
@@ -1211,15 +1366,20 @@ export function InvoicesView({
       return;
     }
     setAresBusy(true);
+    setClientVatResult(null);
     try {
       const s = await lookupAres(clean);
+      const nextDic = s.dic || clientDic;
       setClientIco(s.ico);
-      setClientDic(s.dic || clientDic);
+      setClientDic(nextDic);
       setClientName(s.name || clientName);
       setClientStreet(s.street || clientStreet);
       setClientCity(s.city || clientCity);
       setClientZip(s.zip || clientZip);
       notify(`Načteno z ARES: ${s.name}`);
+      if (nextDic && /^[A-Z]{2}[A-Z0-9]{2,14}$/.test(nextDic.replace(/\s+/g, '').toUpperCase())) {
+        void runClientVatCheck(nextDic);
+      }
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Dotaz na ARES selhal.', 'error');
     } finally {
@@ -1347,85 +1507,20 @@ export function InvoicesView({
     }
   };
 
-  const handleSendEmail = async (inv: Invoice, isReminder: boolean) => {
-    const matchedClient = clients.find(
-      (c) => c.id === inv.clientId || (inv.clientIco && c.ico === inv.clientIco)
-    );
-    const toEmail = inv.clientEmail || matchedClient?.email || '';
-    const curr = inv.currency || 'CZK';
-    const docLabel = getDocumentTypeShortLabel(inv.documentType);
-    const bankAcc = inv.companyBankAccount || activeCompany?.bankAccount || '';
-    const diff = daysUntilDue(inv.dueDate);
-    const overdueDays = diff !== null && diff < 0 ? Math.abs(diff) : 0;
-    const reminderNum = (inv.reminderCount || 0) + 1;
+  const handleSendEmail = (inv: Invoice, isReminder: boolean) => {
+    setEmailModalState({ invoice: inv, isReminder });
+  };
 
-    const subject = isReminder
-      ? `${reminderNum}. upomínka – neuhrazená faktura č. ${inv.invoiceNumber} (${inv.companyName})`
-      : `${docLabel} č. ${inv.invoiceNumber} – ${inv.companyName}`;
-
-    const bodyLines = isReminder
-      ? [
-          'Dobrý den,',
-          '',
-          `dovolujeme si Vám připomenout neuhrazenou fakturu č. ${inv.invoiceNumber}, která je ${overdueDays} dní po datu splatnosti (${formatDateCz(inv.dueDate)}).`,
-          '',
-          `Částka k úhradě: ${formatCzk(Math.max(0, inv.totalWithVat - inv.paidAmount) || inv.totalWithVat, curr)}`,
-          `Číslo účtu: ${bankAcc || 'viz doklad'}`,
-          `Variabilní symbol: ${inv.variableSymbol || inv.invoiceNumber}`,
-          '',
-          'Pokud jste platbu již odeslali, považujte prosím tento e-mail za bezpředmětný.',
-          '',
-          `S pozdravem,`,
-          inv.companyName,
-        ]
-      : [
-          'Dobrý den,',
-          '',
-          `v příloze zasíláme doklad ${docLabel.toLowerCase()} č. ${inv.invoiceNumber} ze dne ${formatDateCz(inv.issueDate)}.`,
-          '',
-          `Celková částka: ${formatCzk(inv.totalWithVat, curr)}`,
-          inv.documentType === 'QUOTE'
-            ? `Platnost nabídky do: ${formatDateCz(inv.dueDate)}`
-            : `Datum splatnosti: ${formatDateCz(inv.dueDate)}`,
-          ...(inv.documentType !== 'QUOTE' && inv.documentType !== 'CREDIT_NOTE'
-            ? [
-                `Číslo účtu: ${bankAcc || 'viz doklad'}`,
-                `Variabilní symbol: ${inv.variableSymbol || inv.invoiceNumber}`,
-              ]
-            : []),
-          '',
-          'S pozdravem,',
-          inv.companyName,
-        ];
-
-    const body = bodyLines.join('\n');
-
+  const handleDownloadIsdoc = async (inv: Invoice) => {
+    if (!activeCompany) return;
     try {
-      if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(`${subject}\n\n${body}`);
-      }
-    } catch {
-      // Clipboard may be blocked in iframe; continue opening mailto
+      const { generateIsdocXml } = await import('../lib/isdocAndTaxXml');
+      const xml = generateIsdocXml(inv, activeCompany);
+      downloadTextFile(xml, `${inv.invoiceNumber}.isdoc`, 'application/xml;charset=utf-8');
+      notify(`Elektronická faktura ${inv.invoiceNumber}.isdoc (ISDOC 6.0.2) byla stažena.`);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Generování ISDOC selhalo.', 'error');
     }
-
-    const mailtoUrl = `mailto:${encodeURIComponent(toEmail)}?subject=${encodeURIComponent(
-      subject
-    )}&body=${encodeURIComponent(body)}`;
-    const link = document.createElement('a');
-    link.href = mailtoUrl;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-
-    if (workspace) {
-      await recordInvoiceEmailAction(workspace.id, inv, isReminder);
-    }
-
-    notify(
-      isReminder
-        ? `${reminderNum}. upomínka byla připravena v e-mailovém klientu (text zkopírován do schránky).`
-        : `E-mail s údaji dokladu ${inv.invoiceNumber} byl připraven (text zkopírován do schránky). Tip: pro přiložení PDF klikněte na Tisk / PDF A4.`
-    );
   };
 
   const handleMarkPaid = async (inv: Invoice) => {
@@ -1467,6 +1562,19 @@ export function InvoicesView({
       setDeletingInvoice(false);
     }
   };
+
+  const emailModalNode = emailModalState ? (
+    <InvoiceEmailModal
+      invoice={emailModalState.invoice}
+      company={activeCompany}
+      clients={clients}
+      workspaceId={workspace?.id || ''}
+      isReminder={emailModalState.isReminder}
+      onClose={() => setEmailModalState(null)}
+      onSent={(msg) => notify(msg)}
+      onError={(msg) => notify(msg, 'error')}
+    />
+  ) : null;
 
   const deleteConfirmModal = deleteConfirmInvoice ? (
     <div className="no-print fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
@@ -1705,21 +1813,32 @@ export function InvoicesView({
               </button>
             )}
             {!deliveryNoteMode && (
-              <button
-                type="button"
-                onClick={async () => {
-                  const { downloadPdfBytes, generateInvoicePdfBytes } = await import(
-                    '../lib/pdfExport'
-                  );
-                  const pdf = await generateInvoicePdfBytes(selectedInvoice, activeCompany, palette);
-                  downloadPdfBytes(pdf, `${selectedInvoice.invoiceNumber}.pdf`);
-                  notify(`PDF dokladu ${selectedInvoice.invoiceNumber} bylo staženo.`);
-                }}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg"
-              >
-                <Download className="w-4 h-4" />
-                Stáhnout PDF
-              </button>
+              <>
+                <button
+                  type="button"
+                  onClick={() => handleDownloadIsdoc(selectedInvoice)}
+                  title="Stáhnout elektronickou fakturu ve standardu ISDOC 6.0.2 (.isdoc)"
+                  className="inline-flex items-center gap-1.5 px-3 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg"
+                >
+                  <FileCode2 className="w-4 h-4" />
+                  ISDOC
+                </button>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const { downloadPdfBytes, generateInvoicePdfBytes } = await import(
+                      '../lib/pdfExport'
+                    );
+                    const pdf = generateInvoicePdfBytes(selectedInvoice, activeCompany, palette);
+                    downloadPdfBytes(pdf, `${selectedInvoice.invoiceNumber}.pdf`);
+                    notify(`PDF dokladu ${selectedInvoice.invoiceNumber} bylo staženo.`);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg"
+                >
+                  <Download className="w-4 h-4" />
+                  Stáhnout PDF
+                </button>
+              </>
             )}
             <button
               type="button"
@@ -1898,6 +2017,7 @@ export function InvoicesView({
           deliveryNoteMode={deliveryNoteMode}
         />
         {deleteConfirmModal}
+        {emailModalNode}
       </div>
     );
   }
@@ -2282,7 +2402,22 @@ export function InvoicesView({
               </div>
 
               <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">DIČ</label>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="block text-xs font-medium text-slate-700">DIČ</label>
+                  <button
+                    type="button"
+                    disabled={vatBusy || !clientDic.trim()}
+                    onClick={() => runClientVatCheck(clientDic)}
+                    className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-700 hover:text-slate-900 disabled:opacity-40"
+                  >
+                    {vatBusy ? (
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                    ) : (
+                      <ShieldCheck className="w-3 h-3 text-emerald-700" />
+                    )}
+                    ADIS / VIES
+                  </button>
+                </div>
                 <input
                   type="text"
                   value={clientDic}
@@ -2303,6 +2438,12 @@ export function InvoicesView({
                   className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
                 />
               </div>
+
+              {clientVatResult && (
+                <div className="col-span-2">
+                  <VatCheckPanel result={clientVatResult} compact />
+                </div>
+              )}
 
               <div className="col-span-2">
                 <label className="block text-xs font-medium text-slate-700 mb-1">Ulice</label>
@@ -2795,6 +2936,13 @@ export function InvoicesView({
         )}
       </div>
 
+      {!isReadOnlyAccountant && (
+        <QuickAiInvoiceBar
+          accentPrimary={palette.primary}
+          onDraftReady={applyAiInvoiceDraft}
+        />
+      )}
+
       {/* Filters */}
       <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
         <div className="inline-flex flex-wrap items-center bg-slate-100 p-0.5 rounded-lg border border-slate-200 self-start">
@@ -2985,7 +3133,7 @@ export function InvoicesView({
                               const { downloadPdfBytes, generateInvoicePdfBytes } = await import(
                                 '../lib/pdfExport'
                               );
-                              const pdf = await generateInvoicePdfBytes(inv, activeCompany, palette);
+                              const pdf = generateInvoicePdfBytes(inv, activeCompany, palette);
                               downloadPdfBytes(pdf, `${inv.invoiceNumber}.pdf`);
                               notify(`PDF dokladu ${inv.invoiceNumber} bylo staženo.`);
                             }}
@@ -3065,6 +3213,7 @@ export function InvoicesView({
         )}
       </div>
       {deleteConfirmModal}
+      {emailModalNode}
     </div>
   );
 }

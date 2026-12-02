@@ -67,6 +67,7 @@ export function SettingsExportView() {
     inventory,
     movements,
     invoices,
+    expenses,
     lookupAres,
     notify,
   } = useApp();
@@ -345,12 +346,13 @@ export function SettingsExportView() {
         company: activeCompany,
         monthKey: packMonthKey,
         invoices,
+        expenses,
         movements,
         inventory: companyInventory,
         warehouses,
       });
       notify(
-        `Balíček ${result.zipFileName} (${result.zipSizeKb} kB) stažen: ${result.issuedInvoicesCount} vydaných PDF, ${result.receivedArchiveFilesCount} přijatých souborů, ${result.cashEntriesCount} pokladních dokladů + POHODA XML.`
+        `Balíček ${result.zipFileName} (${result.zipSizeKb} kB) stažen: ${result.issuedInvoicesCount} PDF + ISDOC, ${result.receivedExpensesCount} nákladů, ${result.cashEntriesCount} pokladních dokladů + EPO XML + POHODA.`
       );
     } catch (err) {
       notify(
@@ -407,9 +409,10 @@ export function SettingsExportView() {
         company: activeCompany,
         monthKey: packMonthKey,
         invoices,
+        expenses,
         movements,
       }),
-    [activeCompany, packMonthKey, invoices, movements]
+    [activeCompany, packMonthKey, invoices, expenses, movements]
   );
 
   const nonOwnerCount = teamMembers.filter((m) => m.role !== 'OWNER').length;

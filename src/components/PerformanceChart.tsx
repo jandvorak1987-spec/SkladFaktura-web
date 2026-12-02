@@ -1,6 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import { formatCzk, round2, timestampToMs, toIsoDate } from '../lib/format';
-import type { Invoice, StockMovement } from '../types';
+import type { Expense, Invoice, StockMovement } from '../types';
 
 type ChartMode = 'CASHFLOW' | 'SALES_STOCK';
 type TimeRange = '6M' | '12M' | '30D' | '7D';
@@ -8,6 +8,7 @@ type TimeRange = '6M' | '12M' | '30D' | '7D';
 interface PerformanceChartProps {
   invoices: Invoice[];
   movements: StockMovement[];
+  expenses?: Expense[];
   accentPrimary: string;
   vatPayer?: boolean;
 }
@@ -48,6 +49,7 @@ function getInvoiceFx(inv: Invoice): number {
 export function PerformanceChart({
   invoices,
   movements,
+  expenses = [],
   accentPrimary,
   vatPayer = true,
 }: PerformanceChartProps) {
@@ -148,12 +150,26 @@ export function PerformanceChart({
       }
     }
 
+    for (const exp of expenses) {
+      if (exp.status === 'CANCELLED' || exp.documentType === 'PROFORMA') continue;
+      const refDate = exp.taxDate || exp.issueDate;
+      const key = isMonthly ? dateToMonthKey(refDate) : refDate;
+      const b = map.get(key);
+      if (!b) continue;
+      const fx = exp.currency && exp.currency !== 'CZK' ? exp.exchangeRate || 1 : 1;
+      const sign = exp.documentType === 'CREDIT_NOTE' ? -1 : 1;
+      const grossCzk = round2((exp.totalWithVat || 0) * fx * sign);
+      const vatCzk = vatPayer && exp.deductibleVat ? round2((exp.vatAmount || 0) * fx * sign) : 0;
+      b.expenseCzk = round2(b.expenseCzk + grossCzk);
+      b.inputVatEstCzk = round2(b.inputVatEstCzk + vatCzk);
+    }
+
     for (const b of result) {
       b.vatDueEstimateCzk = vatPayer ? round2(b.outputVatCzk - b.inputVatEstCzk) : 0;
     }
 
     return result;
-  }, [invoices, movements, range, isMonthly, vatPayer]);
+  }, [invoices, movements, expenses, range, isMonthly, vatPayer]);
 
   const totals = useMemo(() => {
     return buckets.reduce(
@@ -310,7 +326,7 @@ export function PerformanceChart({
           <div>
             <p className="text-xs text-slate-500 flex items-center gap-1.5">
               <span className="inline-block w-2.5 h-2.5 rounded-full bg-rose-500" />
-              Náklady (nákup zásob)
+              Náklady (zásoby + doklady)
             </p>
             <p className="mt-0.5 text-sm font-bold text-rose-700 tabular-nums">
               {formatCzk(shownExpense)}

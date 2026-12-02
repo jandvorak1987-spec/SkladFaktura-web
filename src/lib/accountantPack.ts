@@ -1,4 +1,4 @@
-import type { Company, InventoryItem, Invoice, StockMovement, Warehouse } from '../types';
+import type { Company, Expense, InventoryItem, Invoice, StockMovement, Warehouse } from '../types';
 import {
   calculateInvoiceTotals,
   formatCzk,
@@ -16,10 +16,12 @@ export interface MonthlyAccountantPackSummary {
   monthKey: string;
   issuedInvoicesCount: number;
   receivedArchiveFilesCount: number;
+  receivedExpensesCount: number;
   stockReceiptsCount: number;
   cashEntriesCount: number;
   totalRevenueWithVatCzk: number;
   totalOutputVatCzk: number;
+  totalInputVatCzk: number;
   zipFileName: string;
   zipSizeKb: number;
 }
@@ -57,15 +59,23 @@ export function getMonthlyPackPreviewCounts(params: {
   monthKey: string;
   invoices: Invoice[];
   movements: StockMovement[];
+  expenses?: Expense[];
 }) {
-  const { company, monthKey, invoices, movements } = params;
+  const { company, monthKey, invoices, movements, expenses = [] } = params;
   const companyInvoices = invoices.filter(
     (inv) =>
       (!company || inv.companyId === company.id) &&
       inv.status !== 'CANCELLED' &&
       getMonthKeyFromDate(inv.taxDate || inv.issueDate) === monthKey
   );
+  const monthExpenses = expenses.filter(
+    (exp) =>
+      (!company || exp.companyId === company.id) &&
+      exp.status !== 'CANCELLED' &&
+      getMonthKeyFromDate(exp.taxDate || exp.issueDate) === monthKey
+  );
   const cashInvoices = companyInvoices.filter((inv) => inv.paymentMethod === 'CASH');
+  const cashExpenses = monthExpenses.filter((exp) => exp.paymentMethod === 'CASH');
   const monthReceipts = movements.filter(
     (m) =>
       m.quantityDelta > 0 &&
@@ -74,7 +84,8 @@ export function getMonthlyPackPreviewCounts(params: {
   );
   return {
     issuedCount: companyInvoices.length,
-    cashCount: cashInvoices.length,
+    expensesCount: monthExpenses.length,
+    cashCount: cashInvoices.length + cashExpenses.length,
     receiptsCount: monthReceipts.length,
   };
 }
@@ -82,10 +93,11 @@ export function getMonthlyPackPreviewCounts(params: {
 /**
  * Builds and downloads the complete Monthly Accountant ZIP Pack:
  *  - 01_Vydane_faktury_PDF/   (A4 PDFs of all issued invoices, credit notes & prodejky)
- *  - 02_Prijate_doklady/      (original archived stock-in PDFs/images + CSV summary of stock receipts)
- *  - 03_Pokladna/             (Pokladní kniha PDF + CSV of cash documents)
+ *  - 01_Vydane_faktury_ISDOC/ (ISDOC 6.0.2 XML for every issued invoice)
+ *  - 02_Prijate_doklady/      (original archived stock-in PDFs/images + stock receipts CSV + expenses CSV)
+ *  - 03_Pokladna/             (Pokladní kniha PDF + CSV of cash invoices & cash receipts)
  *  - 04_POHODA/               (Stormware POHODA XML DataPack v2.0 for the month)
- *  - 05_DPH_Prehled/          (VAT summary CSV per § 37 ZDPH)
+ *  - 05_DPH_Prehled/          (VAT summary CSV + MOJE daně EPO XML DPHDP3 & DPHKH1)
  *  - README_Ucetni.txt
  */
 export async function generateAndDownloadMonthlyAccountantPack(params: {
@@ -96,10 +108,27 @@ export async function generateAndDownloadMonthlyAccountantPack(params: {
   movements: StockMovement[];
   inventory: InventoryItem[];
   warehouses: Warehouse[];
+  expenses?: Expense[];
 }): Promise<MonthlyAccountantPackSummary> {
-  const { workspaceId, company, monthKey, invoices, movements, inventory, warehouses } = params;
-  const [{ generateCashbookPdfBytes, generateInvoicePdfBytes }, { buildZipBlob, downloadBlob }] =
-    await Promise.all([import('./pdfExport'), import('./zipBuilder')]);
+  const {
+    workspaceId,
+    company,
+    monthKey,
+    invoices,
+    movements,
+    inventory,
+    warehouses,
+    expenses = [],
+  } = params;
+  const [
+    { generateCashbookPdfBytes, generateInvoicePdfBytes },
+    { buildZipBlob, downloadBlob },
+    { generateIsdocXml, generateEpoDphDp3Xml, generateEpoDphKh1Xml },
+  ] = await Promise.all([
+    import('./pdfExport'),
+    import('./zipBuilder'),
+    import('./isdocAndTaxXml'),
+  ]);
   const entries: ZipEntryInput[] = [];
 
   const monthInvoices = invoices
@@ -140,6 +169,13 @@ export async function generateAndDownloadMonthlyAccountantPack(params: {
     entries.push({
       name: `01_Vydane_faktury_PDF/${fileName}`,
       data: pdfBytes,
+    });
+
+    // ISDOC 6.0.2 electronic invoice XML
+    const isdocName = fileName.replace(/\.pdf$/i, '.isdoc');
+    entries.push({
+      name: `01_Vydane_faktury_ISDOC/${isdocName}`,
+      data: generateIsdocXml(inv, company),
     });
   }
 
@@ -212,21 +248,112 @@ export async function generateAndDownloadMonthlyAccountantPack(params: {
     data: '\uFEFF' + [receiptHeaders.join(';'), ...receiptRows].join('\r\n'),
   });
 
-  // 3. Pokladna (Cashbook PDF + CSV)
-  const cashInvoices = monthInvoices.filter((inv) => inv.paymentMethod === 'CASH');
-  const cashEntries: CashbookEntry[] = cashInvoices.map((inv) => {
-    const fx = inv.currency && inv.currency !== 'CZK' ? inv.exchangeRate || 1 : 1;
-    const grossCzk = round2((inv.totalWithVat || 0) * fx);
-    const isOut = grossCzk < 0 || inv.documentType === 'CREDIT_NOTE';
-    return {
-      date: inv.paidDate || inv.issueDate,
-      docNumber: inv.invoiceNumber,
-      partner: inv.clientName || 'Konečný zákazník',
-      description: `${getDocumentTypeShortLabel(inv.documentType)} (${inv.status === 'PAID' ? 'uhrazeno' : 'vystaveno'})`,
-      incomeCzk: isOut ? 0 : Math.abs(grossCzk),
-      expenseCzk: isOut ? Math.abs(grossCzk) : 0,
-    };
+  // 2b. Received Supplier Invoices & Operating Expenses CSV
+  const monthExpenses = expenses
+    .filter(
+      (exp) =>
+        exp.companyId === company.id &&
+        exp.status !== 'CANCELLED' &&
+        getMonthKeyFromDate(exp.taxDate || exp.issueDate) === monthKey
+    )
+    .sort((a, b) => (a.issueDate || '').localeCompare(b.issueDate || ''));
+
+  let totalInputVatCzk = 0;
+  for (const exp of monthExpenses) {
+    if (exp.deductibleVat && exp.documentType !== 'PROFORMA') {
+      const fx = exp.currency && exp.currency !== 'CZK' ? exp.exchangeRate || 1 : 1;
+      const sign = exp.documentType === 'CREDIT_NOTE' ? -1 : 1;
+      totalInputVatCzk = round2(totalInputVatCzk + (exp.vatAmount || 0) * fx * sign);
+    }
+  }
+
+  const expHeaders = [
+    'Typ',
+    'Číslo dokladu',
+    'VS',
+    'Datum vystavení',
+    'DUZP',
+    'Splatnost',
+    'Dodavatel',
+    'IČO',
+    'DIČ',
+    'Kategorie',
+    'Popis',
+    'Úhrada',
+    'Stav',
+    'Měna',
+    'Kurz',
+    'Sazba DPH %',
+    'Základ (CZK)',
+    'DPH (CZK)',
+    'Celkem s DPH (CZK)',
+    'Nárok na odpočet DPH',
+  ];
+  const expRows = monthExpenses.map((exp) => {
+    const fx = exp.currency && exp.currency !== 'CZK' ? exp.exchangeRate || 1 : 1;
+    const sign = exp.documentType === 'CREDIT_NOTE' ? -1 : 1;
+    return [
+      exp.documentType,
+      exp.documentNumber,
+      exp.variableSymbol || '',
+      exp.issueDate,
+      exp.taxDate || exp.issueDate,
+      exp.dueDate,
+      exp.supplierName,
+      exp.supplierIco || '',
+      exp.supplierDic || '',
+      exp.category,
+      exp.description || '',
+      exp.paymentMethod,
+      exp.status,
+      exp.currency || 'CZK',
+      fx,
+      exp.vatRate,
+      round2((exp.amountWithoutVat || 0) * fx * sign).toFixed(2),
+      round2((exp.vatAmount || 0) * fx * sign).toFixed(2),
+      round2((exp.totalWithVat || 0) * fx * sign).toFixed(2),
+      exp.deductibleVat ? 'ANO' : 'NE',
+    ]
+      .map(escCsv)
+      .join(';');
   });
+  entries.push({
+    name: `02_Prijate_doklady/naklady_prijate_faktury_${monthKey}.csv`,
+    data: '\uFEFF' + [expHeaders.join(';'), ...expRows].join('\r\n'),
+  });
+
+  // 3. Pokladna (Cashbook PDF + CSV — issued cash docs + cash expense receipts)
+  const cashInvoices = monthInvoices.filter((inv) => inv.paymentMethod === 'CASH');
+  const cashEntries: CashbookEntry[] = [
+    ...cashInvoices.map((inv) => {
+      const fx = inv.currency && inv.currency !== 'CZK' ? inv.exchangeRate || 1 : 1;
+      const grossCzk = round2((inv.totalWithVat || 0) * fx);
+      const isOut = grossCzk < 0 || inv.documentType === 'CREDIT_NOTE';
+      return {
+        date: inv.paidDate || inv.issueDate,
+        docNumber: inv.invoiceNumber,
+        partner: inv.clientName || 'Konečný zákazník',
+        description: `${getDocumentTypeShortLabel(inv.documentType)} (${inv.status === 'PAID' ? 'uhrazeno' : 'vystaveno'})`,
+        incomeCzk: isOut ? 0 : Math.abs(grossCzk),
+        expenseCzk: isOut ? Math.abs(grossCzk) : 0,
+      };
+    }),
+    ...monthExpenses
+      .filter((exp) => exp.paymentMethod === 'CASH')
+      .map((exp) => {
+        const fx = exp.currency && exp.currency !== 'CZK' ? exp.exchangeRate || 1 : 1;
+        const grossCzk = round2(Math.abs((exp.totalWithVat || 0) * fx));
+        const isCredit = exp.documentType === 'CREDIT_NOTE';
+        return {
+          date: exp.paidDate || exp.issueDate,
+          docNumber: exp.documentNumber,
+          partner: exp.supplierName || 'Dodavatel',
+          description: `Hotovostní výdaj: ${exp.description || exp.category}`,
+          incomeCzk: isCredit ? grossCzk : 0,
+          expenseCzk: isCredit ? 0 : grossCzk,
+        };
+      }),
+  ].sort((a, b) => a.date.localeCompare(b.date));
   const totalCashIncome = round2(cashEntries.reduce((s, e) => s + e.incomeCzk, 0));
   const totalCashExpense = round2(cashEntries.reduce((s, e) => s + e.expenseCzk, 0));
 
@@ -326,7 +453,34 @@ export async function generateAndDownloadMonthlyAccountantPack(params: {
     data: '\uFEFF' + [vatHeaders.join(';'), ...vatRows].join('\r\n'),
   });
 
+  // 5b. MOJE daně EPO XML exports (DPHDP3 + DPHKH1)
+  const [yStr, mStr] = monthKey.split('-');
+  const periodYear = Number(yStr) || new Date().getFullYear();
+  const periodMonth = Number(mStr) || new Date().getMonth() + 1;
+
+  entries.push({
+    name: `05_DPH_Prehled/EPO_DPHDP3_${monthKey}.xml`,
+    data: generateEpoDphDp3Xml({
+      company,
+      issuedInvoices: monthInvoices,
+      expenses: monthExpenses,
+      year: periodYear,
+      month: periodMonth,
+    }),
+  });
+  entries.push({
+    name: `05_DPH_Prehled/EPO_DPHKH1_${monthKey}.xml`,
+    data: generateEpoDphKh1Xml({
+      company,
+      issuedInvoices: monthInvoices,
+      expenses: monthExpenses,
+      year: periodYear,
+      month: periodMonth,
+    }),
+  });
+
   // 6. README_Ucetni.txt
+  const netVatCzk = round2(totalOutputVatCzk - totalInputVatCzk);
   const readme = [
     `MĚSÍČNÍ BALÍČEK PRO ÚČETNÍ — ${monthKey}`,
     `==============================================`,
@@ -335,15 +489,18 @@ export async function generateAndDownloadMonthlyAccountantPack(params: {
     `Vygenerováno: ${new Date().toLocaleString('cs-CZ')}`,
     ``,
     `OBSAH ARCHIVU:`,
-    `1. 01_Vydane_faktury_PDF/ — ${monthInvoices.length} vydaných dokladů v PDF (faktury, prodejky, dobropisy)`,
-    `2. 02_Prijate_doklady/    — ${receivedArchiveFilesCount} originálních přijatých dokladů + přehled ${monthReceipts.length} příjemek (CSV)`,
-    `3. 03_Pokladna/           — Pokladní kniha v PDF + CSV (${cashEntries.length} hotovostních dokladů, příjmy ${formatCzk(totalCashIncome)})`,
-    `4. 04_POHODA/             — Stormware POHODA XML DataPack v2.0 (připraveno pro přímý import)`,
-    `5. 05_DPH_Prehled/        — Podklad pro přiznání k DPH a Kontrolní hlášení dle § 37 ZDPH (CSV pro Excel)`,
+    `1. 01_Vydane_faktury_PDF/   — ${monthInvoices.length} vydaných dokladů v PDF (faktury, prodejky, dobropisy)`,
+    `   01_Vydane_faktury_ISDOC/ — ${monthInvoices.length} elektronických faktur ve formátu ISDOC 6.0.2 (.isdoc)`,
+    `2. 02_Prijate_doklady/      — ${receivedArchiveFilesCount} originálních souborů + ${monthReceipts.length} příjemek + ${monthExpenses.length} přijatých nákladů/faktur (CSV)`,
+    `3. 03_Pokladna/             — Pokladní kniha v PDF + CSV (${cashEntries.length} hotovostních dokladů, příjmy ${formatCzk(totalCashIncome)}, výdeje ${formatCzk(totalCashExpense)})`,
+    `4. 04_POHODA/               — Stormware POHODA XML DataPack v2.0 (připraveno pro přímý import)`,
+    `5. 05_DPH_Prehled/          — Podklad DPH (CSV) + daňová XML pro portál MOJE daně (EPO DPHDP3 a DPHKH1)`,
     ``,
     `SOUHRN MĚSÍCE (DAŇOVÉ DOKLADY):`,
     `- Celkem fakturováno s DPH: ${formatCzk(totalRevenueWithVatCzk)}`,
     `- DPH na výstupu celkem:    ${formatCzk(totalOutputVatCzk)}`,
+    `- DPH na vstupu (náklady):  ${formatCzk(totalInputVatCzk)}`,
+    `- Výsledná DPH (výstup-vstup): ${formatCzk(netVatCzk)}`,
   ].join('\r\n');
   entries.push({ name: 'README_Ucetni.txt', data: readme });
 
@@ -356,10 +513,12 @@ export async function generateAndDownloadMonthlyAccountantPack(params: {
     monthKey,
     issuedInvoicesCount: monthInvoices.length,
     receivedArchiveFilesCount,
+    receivedExpensesCount: monthExpenses.length,
     stockReceiptsCount: monthReceipts.length,
     cashEntriesCount: cashEntries.length,
     totalRevenueWithVatCzk,
     totalOutputVatCzk,
+    totalInputVatCzk,
     zipFileName,
     zipSizeKb: Math.max(1, Math.round(zipBlob.size / 1024)),
   };

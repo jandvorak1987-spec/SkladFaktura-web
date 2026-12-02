@@ -4,6 +4,7 @@ import {
   Archive,
   BarChart3,
   Download,
+  FileCode2,
   FileText,
   Loader2,
   Percent,
@@ -97,7 +98,8 @@ function getInvoiceCzkMultiplier(inv: Invoice): number {
 }
 
 export function ReportsVatView() {
-  const { workspace, activeCompany, invoices, inventory, movements, warehouses, notify } = useApp();
+  const { workspace, activeCompany, invoices, expenses, inventory, movements, warehouses, notify } =
+    useApp();
   const palette = getCompanyPalette(activeCompany?.accentIndex);
   const [period, setPeriod] = useState<PeriodPreset>('THIS_MONTH');
   const [buildingZip, setBuildingZip] = useState(false);
@@ -126,6 +128,16 @@ export function ReportsVatView() {
       return refDate >= range.from && refDate <= range.to;
     });
   }, [invoices, activeCompany, range]);
+
+  const periodExpenses = useMemo(() => {
+    return expenses.filter((exp) => {
+      if (activeCompany && exp.companyId !== activeCompany.id) return false;
+      if (exp.status === 'CANCELLED') return false;
+      if (exp.documentType === 'PROFORMA') return false;
+      const refDate = exp.taxDate || exp.issueDate;
+      return refDate >= range.from && refDate <= range.to;
+    });
+  }, [expenses, activeCompany, range]);
 
   const metrics = useMemo(() => {
     let revenueNetCzk = 0;
@@ -317,11 +329,32 @@ export function ReportsVatView() {
       .slice(0, 12);
     invoiceProfitRows.sort((a, b) => b.taxDate.localeCompare(a.taxDate));
 
+    let operatingExpensesNetCzk = 0;
+    let operatingExpensesGrossCzk = 0;
+    let deductibleInputVatCzk = 0;
+    for (const exp of periodExpenses) {
+      const fx = exp.currency && exp.currency !== 'CZK' ? exp.exchangeRate || 1 : 1;
+      const sign = exp.documentType === 'CREDIT_NOTE' ? -1 : 1;
+      operatingExpensesNetCzk += round2((exp.amountWithoutVat || 0) * fx * sign);
+      operatingExpensesGrossCzk += round2((exp.totalWithVat || 0) * fx * sign);
+      if (exp.deductibleVat) {
+        deductibleInputVatCzk += round2((exp.vatAmount || 0) * fx * sign);
+      }
+    }
+    operatingExpensesNetCzk = round2(operatingExpensesNetCzk);
+    operatingExpensesGrossCzk = round2(operatingExpensesGrossCzk);
+    deductibleInputVatCzk = round2(deductibleInputVatCzk);
+    const netVatDueCzk = round2(totalVatCzk - deductibleInputVatCzk);
+
     return {
       revenueNetCzk,
       totalVatCzk,
       totalGrossCzk,
       cogsCzk,
+      operatingExpensesNetCzk,
+      operatingExpensesGrossCzk,
+      deductibleInputVatCzk,
+      netVatDueCzk,
       grossProfitCzk,
       marginPercent,
       paidGrossCzk: round2(paidGrossCzk),
@@ -332,7 +365,7 @@ export function ReportsVatView() {
       topClients,
       invoiceProfitRows,
     };
-  }, [taxDocuments, activeCompany, inventoryLookups]);
+  }, [taxDocuments, periodExpenses, activeCompany, inventoryLookups]);
 
   const handleExportVatCsv = () => {
     const header =
@@ -368,6 +401,52 @@ export function ReportsVatView() {
     notify('Podklad pro DPH a účetní (CSV) byl stažen.');
   };
 
+  const handleExportEpoXml = async (kind: 'DPHDP3' | 'DPHKH1') => {
+    if (!activeCompany) return;
+    try {
+      const { generateEpoDphDp3Xml, generateEpoDphKh1Xml } = await import('../lib/isdocAndTaxXml');
+      const [yStr, mStr] = range.monthKey.split('-');
+      const year = Number(yStr) || new Date().getFullYear();
+      const month = Number(mStr) || new Date().getMonth() + 1;
+      const quarter =
+        period === 'THIS_QUARTER' ? Math.floor((new Date().getMonth()) / 3) + 1 : undefined;
+
+      const xml =
+        kind === 'DPHDP3'
+          ? generateEpoDphDp3Xml({
+              company: activeCompany,
+              year,
+              month: quarter ? undefined : month,
+              quarter,
+              issuedInvoices: taxDocuments,
+              expenses: periodExpenses,
+            })
+          : generateEpoDphKh1Xml({
+              company: activeCompany,
+              year,
+              month: quarter ? undefined : month,
+              quarter,
+              issuedInvoices: taxDocuments,
+              expenses: periodExpenses,
+            });
+
+      const safeComp =
+        (activeCompany.name || 'firma').replace(/[^a-zA-Z0-9_-]+/g, '_').toLowerCase();
+      downloadTextFile(
+        xml,
+        `EPO_${kind}_${safeComp}_${range.monthKey}.xml`,
+        'application/xml;charset=utf-8'
+      );
+      notify(
+        kind === 'DPHDP3'
+          ? 'XML Přiznání k DPH (DPHDP3) pro portál MOJE daně bylo staženo.'
+          : 'XML Kontrolního hlášení (DPHKH1) pro portál MOJE daně bylo staženo.'
+      );
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Generování EPO XML selhalo.', 'error');
+    }
+  };
+
   const handleQuickDownloadAccountantZip = async () => {
     if (!workspace || !activeCompany) return;
     setBuildingZip(true);
@@ -378,12 +457,13 @@ export function ReportsVatView() {
         company: activeCompany,
         monthKey: range.monthKey,
         invoices,
+        expenses,
         movements,
         inventory,
         warehouses,
       });
       notify(
-        `Měsíční balíček ${res.zipFileName} (${res.zipSizeKb} kB) stažen (${res.issuedInvoicesCount} PDF + POHODA XML + pokladna).`
+        `Měsíční balíček ${res.zipFileName} (${res.zipSizeKb} kB) stažen (${res.issuedInvoicesCount} PDF + ISDOC + ${res.receivedExpensesCount} nákladů + EPO XML + POHODA).`
       );
     } catch (err) {
       notify(
@@ -494,26 +574,32 @@ export function ReportsVatView() {
 
         <div className="bg-white border border-slate-200 rounded-xl p-5">
           <div className="flex items-center justify-between text-xs font-medium text-slate-500">
-            <span>DPH na výstupu</span>
+            <span>{metrics.netVatDueCzk >= 0 ? 'DPH k odvodu (Výstup − Vstup)' : 'Nadměrný odpočet DPH'}</span>
             <Receipt className="w-4 h-4 text-slate-400" />
           </div>
-          <p className="text-2xl font-bold text-slate-900 mt-2 tabular-nums">
-            {formatCzk(metrics.totalVatCzk)}
+          <p
+            className={`text-2xl font-bold mt-2 tabular-nums ${
+              metrics.netVatDueCzk < 0 ? 'text-emerald-700' : 'text-slate-900'
+            }`}
+          >
+            {formatCzk(Math.abs(metrics.netVatDueCzk))}
           </p>
           <p className="text-xs text-slate-500 mt-1 tabular-nums">
-            Uhrazeno {formatCzk(metrics.paidGrossCzk)}
+            Výstup {formatCzk(metrics.totalVatCzk)} · Vstup {formatCzk(metrics.deductibleInputVatCzk)}
           </p>
         </div>
 
         <div className="bg-white border border-slate-200 rounded-xl p-5">
           <div className="flex items-center justify-between text-xs font-medium text-slate-500">
-            <span>Nákupní náklady (zboží)</span>
+            <span>Náklady (zboží + provozní)</span>
             <TrendingUp className="w-4 h-4 text-slate-400" />
           </div>
           <p className="text-2xl font-bold text-slate-900 mt-2 tabular-nums">
-            {formatCzk(metrics.cogsCzk)}
+            {formatCzk(round2(metrics.cogsCzk + metrics.operatingExpensesNetCzk))}
           </p>
-          <p className="text-xs text-slate-500 mt-1">Dle nákupních cen na skladových kartách</p>
+          <p className="text-xs text-slate-500 mt-1 tabular-nums">
+            Zboží {formatCzk(metrics.cogsCzk)} · Náklady {formatCzk(metrics.operatingExpensesNetCzk)}
+          </p>
         </div>
 
         <div className="bg-white border border-slate-200 rounded-xl p-5">
@@ -539,14 +625,33 @@ export function ReportsVatView() {
 
       {/* VAT Breakdown Table */}
       <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-        <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between">
+        <div className="px-5 py-4 border-b border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div>
             <h2 className="text-sm font-semibold text-slate-900">
-              Rozpis DPH podle sazeb (podklad pro Přiznání k DPH a Kontrolní hlášení)
+              Rozpis DPH podle sazeb a daňová XML (MOJE daně / EPO)
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              Cizoměnové doklady jsou přepočteny uloženým kurzem ČNB do CZK. Dobropisy se automaticky odečítají.
+              Cizoměnové doklady jsou přepočteny uloženým kurzem ČNB do CZK. Zahrnuje i nárok na
+              odpočet DPH z {periodExpenses.length} přijatých nákladů v období.
             </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => handleExportEpoXml('DPHDP3')}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-800 bg-slate-100 hover:bg-slate-200 border border-slate-200 rounded-lg whitespace-nowrap"
+            >
+              <FileCode2 className="w-3.5 h-3.5" />
+              EPO Přiznání DPH (DPHDP3)
+            </button>
+            <button
+              type="button"
+              onClick={() => handleExportEpoXml('DPHKH1')}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-800 bg-slate-100 hover:bg-slate-200 border border-slate-200 rounded-lg whitespace-nowrap"
+            >
+              <FileCode2 className="w-3.5 h-3.5" />
+              EPO Kontrolní hlášení (DPHKH1)
+            </button>
           </div>
         </div>
         <div className="overflow-x-auto">
@@ -555,7 +660,7 @@ export function ReportsVatView() {
               <tr className="border-b border-slate-200 bg-slate-50/70 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
                 <th className="py-3 px-5">Sazba / režim DPH</th>
                 <th className="py-3 px-5 text-right">Základ daně (CZK)</th>
-                <th className="py-3 px-5 text-right">DPH na výstupu (CZK)</th>
+                <th className="py-3 px-5 text-right">DPH (CZK)</th>
                 <th className="py-3 px-5 text-right">Celkem s DPH (CZK)</th>
               </tr>
             </thead>
@@ -571,7 +676,7 @@ export function ReportsVatView() {
                 </tr>
               ))}
               <tr className="bg-slate-50 font-semibold">
-                <td className="py-3 px-5 text-slate-900">Celkem za období</td>
+                <td className="py-3 px-5 text-slate-900">Celkem výstup (vydané doklady)</td>
                 <td className="py-3 px-5 text-right text-slate-900">
                   {formatCzk(metrics.revenueNetCzk)}
                 </td>
@@ -581,6 +686,32 @@ export function ReportsVatView() {
                 <td className="py-3 px-5 text-right text-slate-900">
                   {formatCzk(metrics.totalGrossCzk)}
                 </td>
+              </tr>
+              <tr>
+                <td className="py-3 px-5 font-medium text-emerald-800">
+                  Odpočet DPH na vstupu ({periodExpenses.length} přijatých nákladů)
+                </td>
+                <td className="py-3 px-5 text-right text-slate-700">
+                  {formatCzk(metrics.operatingExpensesNetCzk)}
+                </td>
+                <td className="py-3 px-5 text-right font-semibold text-emerald-700">
+                  −{formatCzk(metrics.deductibleInputVatCzk)}
+                </td>
+                <td className="py-3 px-5 text-right text-slate-700">
+                  {formatCzk(metrics.operatingExpensesGrossCzk)}
+                </td>
+              </tr>
+              <tr className="bg-slate-900 text-white font-semibold">
+                <td className="py-3 px-5">
+                  {metrics.netVatDueCzk >= 0
+                    ? 'Vlastní daňová povinnost (DPH k odvodu FÚ)'
+                    : 'Nadměrný odpočet DPH'}
+                </td>
+                <td className="py-3 px-5 text-right text-slate-300">—</td>
+                <td className="py-3 px-5 text-right">
+                  {formatCzk(Math.abs(metrics.netVatDueCzk))}
+                </td>
+                <td className="py-3 px-5 text-right text-slate-300">—</td>
               </tr>
             </tbody>
           </table>

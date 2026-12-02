@@ -23,7 +23,10 @@ import {
   isInvoiceOverdue,
   round2,
 } from '../lib/format';
-import type { AppSection } from '../types';
+import type { AiInvoiceDraft, AppSection } from '../types';
+import { DashboardAgingForecast } from './DashboardAgingForecast';
+import { DashboardQuickDropzone, type DropRouteTarget } from './DashboardQuickDropzone';
+import { QuickAiInvoiceBar } from './QuickAiInvoiceBar';
 
 const PerformanceChart = lazy(() =>
   import('./PerformanceChart').then((m) => ({ default: m.PerformanceChart }))
@@ -32,9 +35,16 @@ const PerformanceChart = lazy(() =>
 interface DashboardViewProps {
   onNavigate: (section: AppSection) => void;
   onQuickCreateInvoice: () => void;
+  onRouteDroppedFiles: (files: File[], target: DropRouteTarget) => void;
+  onApplyAiInvoiceDraft: (draft: AiInvoiceDraft) => void;
 }
 
-export function DashboardView({ onNavigate, onQuickCreateInvoice }: DashboardViewProps) {
+export function DashboardView({
+  onNavigate,
+  onQuickCreateInvoice,
+  onRouteDroppedFiles,
+  onApplyAiInvoiceDraft,
+}: DashboardViewProps) {
   const {
     activeCompany,
     isReadOnlyAccountant,
@@ -42,9 +52,11 @@ export function DashboardView({ onNavigate, onQuickCreateInvoice }: DashboardVie
     inventory,
     movements,
     invoices,
+    expenses,
     bankTransactions,
     lowStockItems,
     overdueInvoices,
+    overdueExpenses,
     clients,
   } = useApp();
 
@@ -63,6 +75,11 @@ export function DashboardView({ onNavigate, onQuickCreateInvoice }: DashboardVie
   const companyInvoices = useMemo(
     () => invoices.filter((i) => !activeCompany || i.companyId === activeCompany.id),
     [invoices, activeCompany]
+  );
+
+  const companyExpenses = useMemo(
+    () => expenses.filter((e) => !activeCompany || e.companyId === activeCompany.id),
+    [expenses, activeCompany]
   );
 
   const companyMovements = useMemo(
@@ -171,6 +188,22 @@ export function DashboardView({ onNavigate, onQuickCreateInvoice }: DashboardVie
         </div>
       </div>
 
+      {/* Quick AI 1-Sentence Invoice + Universal Document Dropzone */}
+      {!isReadOnlyAccountant && (
+        <div className="space-y-3">
+          <QuickAiInvoiceBar
+            accentPrimary={palette.primary}
+            onDraftReady={onApplyAiInvoiceDraft}
+            compact
+          />
+          <DashboardQuickDropzone
+            accentPrimary={palette.primary}
+            onRouteFiles={onRouteDroppedFiles}
+            onNavigate={onNavigate}
+          />
+        </div>
+      )}
+
       {/* KPI Strip */}
       <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
         <button
@@ -254,27 +287,52 @@ export function DashboardView({ onNavigate, onQuickCreateInvoice }: DashboardVie
       </div>
 
       {/* Alerts callout if any */}
-      {(lowStockItems.length > 0 || overdueInvoices.length > 0) && (
+      {(lowStockItems.length > 0 || overdueInvoices.length > 0 || overdueExpenses.length > 0) && (
         <div className="bg-amber-50/70 border border-amber-200 rounded-xl px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="flex items-center gap-3 text-sm text-amber-950">
             <Bell className="w-4 h-4 text-amber-700 shrink-0" />
             <span>
               <strong>Centrum upozornění:</strong>{' '}
-              {lowStockItems.length > 0 && `${lowStockItems.length} položek má nízký stav zásob`}
-              {lowStockItems.length > 0 && overdueInvoices.length > 0 && ' · '}
-              {overdueInvoices.length > 0 && `${overdueInvoices.length} faktur je po splatnosti`}
+              {[
+                lowStockItems.length > 0 ? `${lowStockItems.length} položek má nízký stav zásob` : '',
+                overdueInvoices.length > 0 ? `${overdueInvoices.length} faktur je po splatnosti` : '',
+                overdueExpenses.length > 0
+                  ? `${overdueExpenses.length} přijatých nákladů je po splatnosti`
+                  : '',
+              ]
+                .filter(Boolean)
+                .join(' · ')}
             </span>
           </div>
-          <button
-            type="button"
-            onClick={() => onNavigate('alerts')}
-            className="inline-flex items-center gap-1.5 text-sm font-medium text-amber-900 hover:text-amber-700 whitespace-nowrap"
-          >
-            Otevřít upozornění
-            <ArrowRight className="w-4 h-4" />
-          </button>
+          <div className="flex items-center gap-3 shrink-0">
+            {overdueExpenses.length > 0 && (
+              <button
+                type="button"
+                onClick={() => onNavigate('expenses')}
+                className="inline-flex items-center gap-1 text-sm font-medium text-amber-900 hover:text-amber-700 whitespace-nowrap"
+              >
+                Náklady
+                <ArrowRight className="w-3.5 h-3.5" />
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => onNavigate('alerts')}
+              className="inline-flex items-center gap-1.5 text-sm font-medium text-amber-900 hover:text-amber-700 whitespace-nowrap"
+            >
+              Otevřít upozornění
+              <ArrowRight className="w-4 h-4" />
+            </button>
+          </div>
         </div>
       )}
+
+      {/* Receivables Aging Report & 30-Day Cashflow Forecast */}
+      <DashboardAgingForecast
+        invoices={companyInvoices}
+        expenses={companyExpenses}
+        onNavigate={onNavigate}
+      />
 
       {/* Monthly Cashflow & Realtime Performance Chart */}
       <Suspense
@@ -287,6 +345,7 @@ export function DashboardView({ onNavigate, onQuickCreateInvoice }: DashboardVie
         <PerformanceChart
           invoices={companyInvoices}
           movements={companyMovements}
+          expenses={companyExpenses}
           accentPrimary={palette.primary}
           vatPayer={activeCompany?.vatPayer ?? true}
         />

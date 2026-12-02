@@ -1,5 +1,6 @@
 import type {
   BankTransaction,
+  Expense,
   ExtractedDeliveryNote,
   ExtractedLineItem,
   InventoryItem,
@@ -8,12 +9,13 @@ import type {
 } from '../types';
 import { round2, toIsoDate } from './format';
 
-export type StatementFormat = 'ABO_GPC' | 'CSV';
+export type StatementFormat = 'ABO_GPC' | 'CSV' | 'MT940' | 'CAMT053' | 'GATEWAY_CSV' | 'AVIZO';
 
 export interface StatementPreviewRow {
   transaction: ParsedBankTx;
   isDuplicate: boolean;
   matchedInvoice: Invoice | null;
+  matchedExpense: Expense | null;
 }
 
 export interface StatementImportPreview {
@@ -23,12 +25,13 @@ export interface StatementImportPreview {
   totalParsed: number;
   duplicateCount: number;
   autoMatchedCount: number;
+  autoMatchedExpensesCount: number;
   newTransactions: ParsedBankTx[];
 }
 
 export function extractVsFromMessage(message: string): string {
   if (!message) return '';
-  const m = message.match(/(?:VS|VAR\.?\s*SYM\.?|FA(?:KTURA)?)\s*[:#-]?\s*(\d{4,10})/i);
+  const m = message.match(/(?:VS|VAR\.?\s*SYM\.?|FA(?:KTURA)?|\/VS)\s*[:#/-]?\s*(\d{4,10})/i);
   return m ? m[1] : '';
 }
 
@@ -59,10 +62,39 @@ export function decodeBankFileBuffer(buffer: ArrayBuffer, fileName: string): str
 
 export function detectStatementFormat(raw: string, fileName: string): StatementFormat {
   const lower = fileName.toLowerCase();
+  const trimmed = raw.trim();
+
+  if (
+    lower.endsWith('.xml') ||
+    (trimmed.startsWith('<') &&
+      (trimmed.includes('camt.053') || trimmed.includes('BkToCstmrStmt') || trimmed.includes('<Ntry>')))
+  ) {
+    return 'CAMT053';
+  }
+  if (
+    lower.endsWith('.sta') ||
+    lower.endsWith('.mt940') ||
+    /(^|\r?\n):61:/.test(raw)
+  ) {
+    return 'MT940';
+  }
   const hasAbo = raw
     .split(/\r?\n/)
     .some((l) => l.startsWith('075') && l.length >= 97);
-  return hasAbo || lower.endsWith('.gpc') || lower.endsWith('.abo') ? 'ABO_GPC' : 'CSV';
+  if (hasAbo || lower.endsWith('.gpc') || lower.endsWith('.abo')) {
+    return 'ABO_GPC';
+  }
+  const firstLines = raw.split(/\r?\n/).slice(0, 5).join(' ').toLowerCase();
+  if (
+    firstLines.includes('stripe') ||
+    firstLines.includes('comgate') ||
+    firstLines.includes('gopay') ||
+    (firstLines.includes('balance transaction') && firstLines.includes('net')) ||
+    (firstLines.includes('refid') && firstLines.includes('merchant'))
+  ) {
+    return 'GATEWAY_CSV';
+  }
+  return 'CSV';
 }
 
 function normalizeDate(raw: string): string | null {
@@ -80,7 +112,7 @@ function parseCzechAmount(raw: string): number | null {
   const cleaned = raw
     .replace(/\u00A0/g, '')
     .replace(/\s+/g, '')
-    .replace(/CZK|Kč|EUR/gi, '')
+    .replace(/CZK|Kč|EUR|USD|PLN/gi, '')
     .replace(',', '.');
   const num = Number(cleaned);
   return Number.isFinite(num) ? round2(num) : null;
@@ -143,6 +175,209 @@ export function parseGpcStatement(raw: string): ParsedBankTx[] {
   return result;
 }
 
+/**
+ * Parses SWIFT MT940 (.sta, .mt940) bank statements (ČSOB, KB, ČS, RB, Moneta, UniCredit).
+ */
+export function parseMt940Statement(raw: string): ParsedBankTx[] {
+  const lines = raw.split(/\r?\n/);
+  const result: ParsedBankTx[] = [];
+  let currency = 'CZK';
+  let current: ParsedBankTx | null = null;
+  let seq = 0;
+
+  for (const line of lines) {
+    if (line.startsWith(':60F:') || line.startsWith(':60M:')) {
+      const curMatch = line.match(/[CD]\d{6}([A-Z]{3})/);
+      if (curMatch) currency = curMatch[1];
+    } else if (line.startsWith(':61:')) {
+      if (current) result.push(current);
+      seq++;
+      const body = line.slice(4).trim();
+      // Format: YYMMDD[MMDD](C|D|RC|RD)[alpha]AmountN...
+      const m = body.match(/^(\d{2})(\d{2})(\d{2})(?:\d{4})?(R?[CD])[A-Z]?([\d,]+)/);
+      if (!m) {
+        current = null;
+        continue;
+      }
+      const yyyy = Number(m[1]) >= 70 ? 1900 + Number(m[1]) : 2000 + Number(m[1]);
+      const dateIso = `${yyyy}-${m[2]}-${m[3]}`;
+      const isCredit = m[4] === 'C' || m[4] === 'RD';
+      const val = Number(m[5].replace(',', '.')) || 0;
+      const amount = round2(val * (isCredit ? 1 : -1));
+      const refTail = body.slice(m[0].length).trim();
+
+      current = {
+        externalId: `MT940-${dateIso}-${Math.round(Math.abs(amount) * 100)}-${seq}`.slice(0, 100),
+        date: dateIso,
+        amount,
+        currency,
+        variableSymbol: extractVsFromMessage(refTail).slice(0, 30),
+        counterpartyName: '',
+        counterpartyAccount: '',
+        message: '[MT940]',
+        source: 'CSV_IMPORT',
+      };
+    } else if (line.startsWith(':86:') && current) {
+      const info = line.slice(4).trim();
+      const vsMatch = info.match(/(?:\/VS|\?2[0-9]VS|VS[:=\s]*)(\d{1,10})/i);
+      if (vsMatch && !current.variableSymbol) {
+        current.variableSymbol = vsMatch[1].replace(/^0+/, '').slice(0, 30);
+      }
+      const nameMatch = info.match(/\?32([^?]+)/) || info.match(/\/NAME\/([^/]+)/i);
+      if (nameMatch) current.counterpartyName = nameMatch[1].trim().slice(0, 200);
+      const accMatch = info.match(/\?31([^?]+)/) || info.match(/\/BENM\/([^/]+)/i);
+      if (accMatch) current.counterpartyAccount = accMatch[1].trim().slice(0, 60);
+      current.message = `[MT940] ${info.replace(/\?\d{2}/g, ' ').replace(/\s+/g, ' ').trim()}`.slice(0, 300);
+      if (!current.variableSymbol) {
+        current.variableSymbol = extractVsFromMessage(current.message).slice(0, 30);
+      }
+    } else if (current && !line.startsWith(':') && line.trim()) {
+      const extra = line.trim();
+      current.message = `${current.message} ${extra}`.trim().slice(0, 300);
+      if (!current.variableSymbol) {
+        current.variableSymbol = extractVsFromMessage(current.message).slice(0, 30);
+      }
+    }
+  }
+  if (current) result.push(current);
+  return result;
+}
+
+/**
+ * Parses ISO 20022 CAMT.053 XML bank statements (ČS, KB, ČSOB, RB, Moneta, Revolut Business, Air Bank).
+ */
+export function parseCamt053Statement(raw: string): ParsedBankTx[] {
+  if (typeof DOMParser === 'undefined') return [];
+  const parser = new DOMParser();
+  const doc = parser.parseFromString(raw, 'application/xml');
+  if (doc.getElementsByTagName('parsererror').length > 0) return [];
+
+  const getTxt = (el: Element | null, tag: string) => {
+    if (!el) return '';
+    const node = el.getElementsByTagNameNS('*', tag)[0];
+    return (node?.textContent || '').trim();
+  };
+
+  const entries = Array.from(doc.getElementsByTagNameNS('*', 'Ntry'));
+  const txs: ParsedBankTx[] = [];
+
+  entries.forEach((ntry, idx) => {
+    const amtEl = ntry.getElementsByTagNameNS('*', 'Amt')[0];
+    const amtVal = Number((amtEl?.textContent || '').replace(',', '.'));
+    if (!Number.isFinite(amtVal)) return;
+    const currency = (amtEl?.getAttribute('Ccy') || 'CZK').toUpperCase().slice(0, 10);
+    const cdtDbt = getTxt(ntry, 'CdtDbtInd').toUpperCase();
+    const amount = round2(amtVal * (cdtDbt === 'DBIT' ? -1 : 1));
+
+    const bookDt = ntry.getElementsByTagNameNS('*', 'BookgDt')[0];
+    const valDt = ntry.getElementsByTagNameNS('*', 'ValDt')[0];
+    const rawDate =
+      getTxt(bookDt, 'Dt') ||
+      getTxt(bookDt, 'DtTm').slice(0, 10) ||
+      getTxt(valDt, 'Dt') ||
+      toIsoDate();
+    const dateIso = normalizeDate(rawDate) || toIsoDate();
+
+    const refId =
+      getTxt(ntry, 'AcctSvcrRef') ||
+      getTxt(ntry, 'NtryRef') ||
+      `CAMT-${dateIso}-${Math.round(Math.abs(amount) * 100)}-${idx}`;
+
+    const txDtls = ntry.getElementsByTagNameNS('*', 'TxDtls')[0] || ntry;
+    const rltdPties = txDtls.getElementsByTagNameNS('*', 'RltdPties')[0];
+    const partyNode =
+      cdtDbt === 'DBIT'
+        ? rltdPties?.getElementsByTagNameNS('*', 'Cdtr')[0]
+        : rltdPties?.getElementsByTagNameNS('*', 'Dbtr')[0];
+    const acctNode =
+      cdtDbt === 'DBIT'
+        ? rltdPties?.getElementsByTagNameNS('*', 'CdtrAcct')[0]
+        : rltdPties?.getElementsByTagNameNS('*', 'DbtrAcct')[0];
+
+    const counterpartyName = getTxt(partyNode || null, 'Nm') || getTxt(rltdPties || null, 'Nm');
+    const counterpartyAccount =
+      getTxt(acctNode || null, 'IBAN') || getTxt(acctNode || null, 'Id');
+
+    const endToEndId = getTxt(txDtls, 'EndToEndId');
+    const ustrd = getTxt(txDtls, 'Ustrd') || getTxt(ntry, 'AddtlNtryInf');
+    const vsFromEndToEnd = endToEndId.match(/\/VS(\d{1,10})/i)?.[1] || '';
+    const vs = (vsFromEndToEnd || extractVsFromMessage(`${endToEndId} ${ustrd}`)).slice(0, 30);
+
+    txs.push({
+      externalId: `CAMT-${refId}`.slice(0, 100),
+      date: dateIso,
+      amount,
+      currency,
+      variableSymbol: vs,
+      counterpartyName: counterpartyName.slice(0, 200),
+      counterpartyAccount: counterpartyAccount.slice(0, 60),
+      message: `[CAMT.053] ${ustrd || endToEndId}`.trim().slice(0, 300),
+      source: 'CSV_IMPORT',
+    });
+  });
+
+  return txs;
+}
+
+/**
+ * Parses Czech bank e-mail notification texts (Avíza z ČSOB, KB, ČS, RB, Moneta, Air Bank, Creditas, Fio).
+ */
+export function parseBankAvizoText(rawText: string): ParsedBankTx[] {
+  const blocks = rawText
+    .split(/(?:\r?\n\s*---+\s*\r?\n|\r?\n{3,})/)
+    .map((b) => b.trim())
+    .filter((b) => b.length >= 15);
+
+  const txs: ParsedBankTx[] = [];
+  blocks.forEach((block, idx) => {
+    const amountMatch =
+      block.match(/(?:částka|castka|objem|suma|připsáno|pripsano|odepsáno|odepsano|platba)\s*[:=]?\s*([+-]?\s*\d[\d\s\u00A0]*(?:[.,]\d{1,2})?)\s*(CZK|Kč|EUR|USD|PLN)?/i) ||
+      block.match(/([+-]\s*\d[\d\s\u00A0]*(?:[.,]\d{1,2})?)\s*(CZK|Kč|EUR|USD)/i);
+    if (!amountMatch) return;
+
+    let amount = parseCzechAmount(amountMatch[1]);
+    if (amount === null || amount === 0) return;
+
+    const lowerBlock = block.toLowerCase();
+    const explicitlyOutgoing =
+      /odeps[aá]n|odchoz[ií]|z\s+va[sš]eho\s+[uú][cč]tu|platba\s+kartou|v[yý]daj/.test(lowerBlock) &&
+      !/p[rř][ií]choz[ií]|p[rř]ips[aá]n/.test(lowerBlock);
+    if (explicitlyOutgoing && amount > 0) {
+      amount = -amount;
+    }
+
+    const currencyRaw = (amountMatch[2] || 'CZK').toUpperCase();
+    const currency = currencyRaw === 'KČ' ? 'CZK' : currencyRaw;
+
+    const dateMatch =
+      block.match(/(\d{4}-\d{2}-\d{2})/) ||
+      block.match(/(\d{1,2}\.\s*\d{1,2}\.\s*\d{4})/);
+    const dateIso = (dateMatch && normalizeDate(dateMatch[1])) || toIsoDate();
+
+    const vsMatch =
+      block.match(/(?:variabiln[ií]\s*symbol|var\.?\s*sym\.?|VS)\s*[:=#-]?\s*(\d{1,10})/i);
+    const vs = (vsMatch?.[1] || extractVsFromMessage(block)).replace(/^0+/, '').slice(0, 30);
+
+    const accMatch = block.match(/(?:proti[uú][cč]et|[cč][ií]slo\s+[uú][cč]tu\s+pl[aá]tce|[uú][cč]et\s+protistrany)\s*[:=]?\s*([\d-]+\/\d{4}|[A-Z]{2}\d{10,30})/i);
+    const nameMatch = block.match(/(?:pl[aá]tce|protistrana|n[aá]zev\s+proti[uú][cč]tu|p[rř][ií]jemce|odes[ií]latel)\s*[:=]?\s*([^\r\n]{2,120})/i);
+    const msgMatch = block.match(/(?:zpr[aá]va\s*(?:pro\s*p[rř][ií]jemce)?|pozn[aá]mka|popis)\s*[:=]?\s*([^\r\n]{2,200})/i);
+
+    txs.push({
+      externalId: `AVIZO-${dateIso}-${Math.round(Math.abs(amount) * 100)}-${vs || idx}`.slice(0, 100),
+      date: dateIso,
+      amount,
+      currency,
+      variableSymbol: vs,
+      counterpartyName: (nameMatch?.[1] || '').trim().slice(0, 200),
+      counterpartyAccount: (accMatch?.[1] || '').trim().slice(0, 60),
+      message: `[Avízo] ${(msgMatch?.[1] || '').trim()}`.trim().slice(0, 300),
+      source: 'MANUAL',
+    });
+  });
+
+  return txs;
+}
+
 function splitCsvLine(line: string, sep: string): string[] {
   const cols: string[] = [];
   let cur = '';
@@ -168,9 +403,10 @@ function splitCsvLine(line: string, sep: string): string[] {
 }
 
 /**
- * Universal Czech Bank CSV parser supporting Fio, ČS, KB, ČSOB, Air Bank, Raiffeisenbank, Moneta.
+ * Universal Czech Bank & Payment Gateway (Stripe, Comgate, GoPay) CSV parser
+ * supporting Fio, ČS, KB, ČSOB, Air Bank, Raiffeisenbank, Moneta, Stripe, Comgate, GoPay.
  */
-export function parseCsvStatement(raw: string): ParsedBankTx[] {
+export function parseCsvStatement(raw: string, gatewayMode = false): ParsedBankTx[] {
   const lines = raw
     .split(/\r?\n/)
     .map((l) => l.trim())
@@ -184,9 +420,17 @@ export function parseCsvStatement(raw: string): ParsedBankTx[] {
   for (let i = 0; i < Math.min(25, lines.length); i++) {
     const candidateSep = lines[i].includes(';') ? ';' : lines[i].includes('\t') ? '\t' : ',';
     const cols = splitCsvLine(lines[i], candidateSep).map((c) => c.toLowerCase());
-    const hasDate = cols.some((c) => c.includes('datum') || c.includes('date'));
+    const hasDate = cols.some(
+      (c) => c.includes('datum') || c.includes('date') || c.includes('created') || c.includes('čas')
+    );
     const hasAmount = cols.some(
-      (c) => c.includes('objem') || c.includes('částka') || c.includes('castka') || c.includes('amount')
+      (c) =>
+        c.includes('objem') ||
+        c.includes('částka') ||
+        c.includes('castka') ||
+        c.includes('amount') ||
+        c.includes('net') ||
+        c.includes('cena')
     );
     if (hasDate && hasAmount) {
       headerIdx = i;
@@ -201,14 +445,38 @@ export function parseCsvStatement(raw: string): ParsedBankTx[] {
   const findCol = (patterns: string[]) =>
     headers.findIndex((h) => patterns.some((p) => h.includes(p)));
 
-  const idxDate = findCol(['datum', 'date']);
-  const idxAmount = findCol(['objem', 'částka', 'castka', 'amount']);
+  const idxDate = findCol(['datum', 'created', 'date', 'čas']);
+  const idxAmount = findCol(
+    gatewayMode
+      ? ['net', 'amount', 'částka', 'castka', 'objem', 'cena']
+      : ['objem', 'částka', 'castka', 'amount', 'net']
+  );
   const idxCurrency = findCol(['měna', 'mena', 'currency']);
-  const idxVs = findCol(['vs', 'variabilní', 'variabilni', 'variable']);
-  const idxCounterName = findCol(['název protiúčtu', 'nazev protiuctu', 'protiúčet název', 'plátce', 'platce', 'příjemce', 'counterparty']);
+  const idxVs = findCol(['vs', 'variabilní', 'variabilni', 'variable', 'refid', 'order', 'objedn']);
+  const idxCounterName = findCol([
+    'název protiúčtu',
+    'nazev protiuctu',
+    'protiúčet název',
+    'plátce',
+    'platce',
+    'příjemce',
+    'counterparty',
+    'customer',
+    'e-mail',
+    'email',
+  ]);
   const idxCounterAcc = findCol(['protiúčet', 'protiucet', 'číslo účtu', 'account']);
-  const idxMsg = findCol(['zpráva', 'zprava', 'poznámka', 'poznamka', 'popis', 'message', 'komentář']);
-  const idxId = findCol(['id pohybu', 'id transakce', 'identifikace', 'reference', 'id']);
+  const idxMsg = findCol([
+    'zpráva',
+    'zprava',
+    'poznámka',
+    'poznamka',
+    'popis',
+    'description',
+    'message',
+    'komentář',
+  ]);
+  const idxId = findCol(['id pohybu', 'id transakce', 'identifikace', 'transaction id', 'reference', 'id']);
 
   const txs: ParsedBankTx[] = [];
   for (let r = headerIdx + 1; r < lines.length; r++) {
@@ -217,11 +485,13 @@ export function parseCsvStatement(raw: string): ParsedBankTx[] {
     const amount = idxAmount >= 0 ? parseCzechAmount(cols[idxAmount] || '') : null;
     if (!dateIso || amount === null) continue;
 
-    const msg = idxMsg >= 0 ? (cols[idxMsg] || '').slice(0, 300) : '';
+    const rawMsg = idxMsg >= 0 ? (cols[idxMsg] || '').slice(0, 270) : '';
+    const msg = gatewayMode ? `[Brána] ${rawMsg}`.trim().slice(0, 300) : rawMsg;
     const vsRaw = idxVs >= 0 ? (cols[idxVs] || '').replace(/\D/g, '') : '';
-    const vs = (vsRaw || extractVsFromMessage(msg)).slice(0, 30);
+    const vs = (vsRaw || extractVsFromMessage(rawMsg)).slice(0, 30);
+    const prefix = gatewayMode ? 'GW' : 'CSV';
     const extId =
-      (idxId >= 0 && cols[idxId] ? cols[idxId] : `CSV-${dateIso}-${amount}-${vs}-${r}`).slice(
+      (idxId >= 0 && cols[idxId] ? `${prefix}-${cols[idxId]}` : `${prefix}-${dateIso}-${amount}-${vs}-${r}`).slice(
         0,
         100
       );
@@ -230,7 +500,9 @@ export function parseCsvStatement(raw: string): ParsedBankTx[] {
       externalId: extId,
       date: dateIso,
       amount,
-      currency: (idxCurrency >= 0 && cols[idxCurrency] ? cols[idxCurrency] : 'CZK').slice(0, 10),
+      currency: (idxCurrency >= 0 && cols[idxCurrency] ? cols[idxCurrency] : 'CZK')
+        .toUpperCase()
+        .slice(0, 10),
       variableSymbol: vs,
       counterpartyName: (idxCounterName >= 0 ? cols[idxCounterName] || '' : '').slice(0, 200),
       counterpartyAccount: (idxCounterAcc >= 0 ? cols[idxCounterAcc] || '' : '').slice(0, 60),
@@ -256,12 +528,33 @@ export function findBestMatchingInvoice(
   });
   if (byVs.length === 0) return null;
 
-  // Prefer exact balance match (within 1 CZK tolerance)
   const exact = byVs.find((inv) => {
     const remaining = round2(Math.max(0, inv.totalWithVat - inv.paidAmount));
     return Math.abs(remaining - tx.amount) <= 1.0;
   });
   return exact || byVs[0];
+}
+
+export function findBestMatchingExpense(
+  tx: ParsedBankTx,
+  unpaidExpenses: Expense[]
+): Expense | null {
+  if (tx.amount >= 0) return null;
+  const absAmt = Math.abs(tx.amount);
+  const txVs = tx.variableSymbol.replace(/^0+/, '').replace(/\D/g, '');
+
+  if (txVs) {
+    const byVs = unpaidExpenses.filter((exp) => {
+      const expVs = (exp.variableSymbol || '').replace(/^0+/, '').replace(/\D/g, '');
+      const expNum = (exp.documentNumber || '').replace(/^0+/, '').replace(/\D/g, '');
+      return expVs === txVs || (expNum.length >= 4 && expNum === txVs);
+    });
+    if (byVs.length > 0) {
+      const exact = byVs.find((exp) => Math.abs(exp.totalWithVat - absAmt) <= 1.5);
+      return exact || byVs[0];
+    }
+  }
+  return null;
 }
 
 export function buildStatementImportPreview(params: {
@@ -270,10 +563,31 @@ export function buildStatementImportPreview(params: {
   companyId: string;
   existingTransactions: BankTransaction[];
   unpaidCompanyInvoices: Invoice[];
+  unpaidCompanyExpenses?: Expense[];
+  forceFormat?: StatementFormat;
 }): StatementImportPreview {
-  const { rawContent, fileName, companyId, existingTransactions, unpaidCompanyInvoices } = params;
-  const format = detectStatementFormat(rawContent, fileName);
-  const parsed = format === 'ABO_GPC' ? parseGpcStatement(rawContent) : parseCsvStatement(rawContent);
+  const {
+    rawContent,
+    fileName,
+    companyId,
+    existingTransactions,
+    unpaidCompanyInvoices,
+    unpaidCompanyExpenses = [],
+    forceFormat,
+  } = params;
+  const format = forceFormat || detectStatementFormat(rawContent, fileName);
+  const parsed =
+    format === 'ABO_GPC'
+      ? parseGpcStatement(rawContent)
+      : format === 'MT940'
+        ? parseMt940Statement(rawContent)
+        : format === 'CAMT053'
+          ? parseCamt053Statement(rawContent)
+          : format === 'AVIZO'
+            ? parseBankAvizoText(rawContent)
+            : format === 'GATEWAY_CSV'
+              ? parseCsvStatement(rawContent, true)
+              : parseCsvStatement(rawContent, false);
 
   const existingIds = new Set(
     existingTransactions.filter((t) => t.companyId === companyId).map((t) => t.externalId)
@@ -295,27 +609,59 @@ export function buildStatementImportPreview(params: {
       addKey(invNumDigits, inv);
     }
   }
+
+  const expensesByVs = new Map<string, Expense[]>();
+  const addExpKey = (key: string, exp: Expense) => {
+    if (!key) return;
+    const list = expensesByVs.get(key);
+    if (list) list.push(exp);
+    else expensesByVs.set(key, [exp]);
+  };
+  for (const exp of unpaidCompanyExpenses) {
+    const expVs = (exp.variableSymbol || '').replace(/^0+/, '').replace(/\D/g, '');
+    const expNum = (exp.documentNumber || '').replace(/^0+/, '').replace(/\D/g, '');
+    addExpKey(expVs, exp);
+    if (expNum.length >= 4 && expNum !== expVs) addExpKey(expNum, exp);
+  }
+
   const claimedInvoiceIds = new Set<string>();
+  const claimedExpenseIds = new Set<string>();
 
   const rows: StatementPreviewRow[] = parsed.map((tx) => {
     const isDuplicate = existingIds.has(tx.externalId);
     let matchedInvoice: Invoice | null = null;
-    if (!isDuplicate && tx.amount > 0) {
+    let matchedExpense: Expense | null = null;
+
+    if (!isDuplicate) {
       const txVs = tx.variableSymbol.replace(/^0+/, '').replace(/\D/g, '');
-      const bucket = txVs ? invoicesByVs.get(txVs) : undefined;
-      if (bucket && bucket.length > 0) {
-        const available = bucket.filter((inv) => !claimedInvoiceIds.has(inv.id));
-        if (available.length > 0) {
-          matchedInvoice =
-            available.find((inv) => {
-              const remaining = round2(Math.max(0, inv.totalWithVat - inv.paidAmount));
-              return Math.abs(remaining - tx.amount) <= 1.0;
-            }) || available[0];
-          claimedInvoiceIds.add(matchedInvoice.id);
+      if (tx.amount > 0 && txVs) {
+        const bucket = invoicesByVs.get(txVs);
+        if (bucket && bucket.length > 0) {
+          const available = bucket.filter((inv) => !claimedInvoiceIds.has(inv.id));
+          if (available.length > 0) {
+            matchedInvoice =
+              available.find((inv) => {
+                const remaining = round2(Math.max(0, inv.totalWithVat - inv.paidAmount));
+                return Math.abs(remaining - tx.amount) <= 1.0;
+              }) || available[0];
+            claimedInvoiceIds.add(matchedInvoice.id);
+          }
+        }
+      } else if (tx.amount < 0 && txVs) {
+        const bucket = expensesByVs.get(txVs);
+        if (bucket && bucket.length > 0) {
+          const available = bucket.filter((exp) => !claimedExpenseIds.has(exp.id));
+          if (available.length > 0) {
+            const absAmt = Math.abs(tx.amount);
+            matchedExpense =
+              available.find((exp) => Math.abs(exp.totalWithVat - absAmt) <= 1.5) || available[0];
+            claimedExpenseIds.add(matchedExpense.id);
+          }
         }
       }
     }
-    return { transaction: tx, isDuplicate, matchedInvoice };
+
+    return { transaction: tx, isDuplicate, matchedInvoice, matchedExpense };
   });
 
   return {
@@ -325,6 +671,7 @@ export function buildStatementImportPreview(params: {
     totalParsed: rows.length,
     duplicateCount: rows.filter((r) => r.isDuplicate).length,
     autoMatchedCount: rows.filter((r) => !r.isDuplicate && r.matchedInvoice !== null).length,
+    autoMatchedExpensesCount: rows.filter((r) => !r.isDuplicate && r.matchedExpense !== null).length,
     newTransactions: rows.filter((r) => !r.isDuplicate).map((r) => r.transaction),
   };
 }

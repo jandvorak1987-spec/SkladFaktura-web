@@ -27,18 +27,21 @@ import {
   OperationType,
 } from '../lib/firebase';
 import { ensureSharedWorkspace } from '../lib/firestoreService';
+import { loadLocalExpenses } from '../lib/expenseService';
 import {
   hasAdminRights,
   isAccountantMember,
   isInvoiceOverdue,
   needsRestockAlert,
   timestampToMs,
+  toIsoDate,
 } from '../lib/format';
 import type {
   AresSubject,
   BankTransaction,
   Client,
   Company,
+  Expense,
   ExtractedDeliveryNote,
   InventoryItem,
   Invoice,
@@ -47,6 +50,7 @@ import type {
   StockMovement,
   TeamMember,
   TeamRole,
+  VatCheckResult,
   Warehouse,
   Workspace,
 } from '../types';
@@ -80,9 +84,13 @@ interface AppContextValue {
   movements: StockMovement[];
   clients: Client[];
   invoices: Invoice[];
+  expenses: Expense[];
+  expensesStorageMode: 'cloud' | 'local';
+  setLocalExpensesState: React.Dispatch<React.SetStateAction<Expense[]>>;
   bankTransactions: BankTransaction[];
   lowStockItems: InventoryItem[];
   overdueInvoices: Invoice[];
+  overdueExpenses: Expense[];
   totalAlertCount: number;
   signInWithGoogle: () => Promise<void>;
   signInWithEmail: (email: string, password: string) => Promise<void>;
@@ -92,6 +100,7 @@ interface AppContextValue {
   refreshEmailVerification: () => Promise<boolean>;
   signOutUser: () => Promise<void>;
   lookupAres: (ico: string) => Promise<AresSubject>;
+  checkVatDic: (dic: string, bankAccount?: string) => Promise<VatCheckResult>;
   fetchFioTransactions: (apiToken: string, daysBack?: number) => Promise<ParsedBankTx[]>;
   extractAiDeliveryNote: (params: {
     rawText?: string;
@@ -142,6 +151,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [movements, setMovements] = useState<StockMovement[]>([]);
   const [clients, setClients] = useState<Client[]>([]);
   const [invoices, setInvoices] = useState<Invoice[]>([]);
+  const [expenses, setExpenses] = useState<Expense[]>([]);
+  const [expensesStorageMode, setExpensesStorageMode] = useState<'cloud' | 'local'>('cloud');
   const [bankTransactions, setBankTransactions] = useState<BankTransaction[]>([]);
 
   const [fatalError, setFatalError] = useState<Error | null>(null);
@@ -185,6 +196,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
         setMovements([]);
         setClients([]);
         setInvoices([]);
+        setExpenses([]);
+        setExpensesStorageMode('cloud');
         setBankTransactions([]);
         setWorkspaceInitError(null);
       }
@@ -350,6 +363,33 @@ export function AppProvider({ children }: { children: ReactNode }) {
         captureSnapshotError(err, OperationType.LIST, `workspaces/${workspaceId}/bankTransactions`)
     );
 
+    const unsubExpenses = onSnapshot(
+      query(collection(root, 'expenses'), where('memberEmails', 'array-contains', userEmail)),
+      (snap) => {
+        setExpensesStorageMode('cloud');
+        const list = snap.docs
+          .map((d) => ({ id: d.id, ...(d.data() as Omit<Expense, 'id'>) }))
+          .sort((a, b) => {
+            if (b.issueDate !== a.issueDate) return b.issueDate.localeCompare(a.issueDate);
+            return timestampToMs(b.createdAt) - timestampToMs(a.createdAt);
+          });
+        setExpenses(list);
+      },
+      (err) => {
+        const code =
+          typeof err === 'object' && err !== null && 'code' in err
+            ? String((err as { code?: unknown }).code || '')
+            : '';
+        const msg = err instanceof Error ? err.message : String(err);
+        if (code.includes('permission-denied') || msg.toLowerCase().includes('permission')) {
+          setExpensesStorageMode('local');
+          setExpenses(loadLocalExpenses(workspaceId));
+          return;
+        }
+        console.warn('Expenses listener error:', err);
+      }
+    );
+
     return () => {
       unsubWs();
       unsubTeam();
@@ -360,6 +400,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       unsubClients();
       unsubInvoices();
       unsubBank();
+      unsubExpenses();
     };
   }, [authReady, user, userEmail, emailVerified, workspaceId, captureSnapshotError]);
 
@@ -408,7 +449,18 @@ export function AppProvider({ children }: { children: ReactNode }) {
     );
   }, [invoices, activeCompany]);
 
-  const totalAlertCount = lowStockItems.length + overdueInvoices.length;
+  const overdueExpenses = useMemo(() => {
+    const today = toIsoDate();
+    return expenses.filter(
+      (e) =>
+        (!activeCompany || e.companyId === activeCompany.id) &&
+        e.status === 'UNPAID' &&
+        Boolean(e.dueDate) &&
+        e.dueDate < today
+    );
+  }, [expenses, activeCompany]);
+
+  const totalAlertCount = lowStockItems.length + overdueInvoices.length + overdueExpenses.length;
 
   const signInWithGoogle = useCallback(async () => {
     try {
@@ -467,6 +519,21 @@ export function AppProvider({ children }: { children: ReactNode }) {
     if (!res.ok) throw new Error(data.error || 'Dotaz na ARES selhal.');
     return data as AresSubject;
   }, []);
+
+  const checkVatDic = useCallback(
+    async (dic: string, bankAccount?: string): Promise<VatCheckResult> => {
+      const cleanDic = dic.replace(/\s+/g, '').toUpperCase();
+      const params = new URLSearchParams({ dic: cleanDic });
+      if (bankAccount && bankAccount.trim()) {
+        params.set('account', bankAccount.trim());
+      }
+      const res = await fetch(`/api/vat-check?${params.toString()}`);
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Ověření DIČ v registrech ADIS / VIES selhalo.');
+      return data as VatCheckResult;
+    },
+    []
+  );
 
   const fetchFioTransactions = useCallback(
     async (apiToken: string, daysBack = 30): Promise<ParsedBankTx[]> => {
@@ -533,9 +600,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
       movements,
       clients,
       invoices,
+      expenses,
+      expensesStorageMode,
+      setLocalExpensesState: setExpenses,
       bankTransactions,
       lowStockItems,
       overdueInvoices,
+      overdueExpenses,
       totalAlertCount,
       signInWithGoogle,
       signInWithEmail,
@@ -545,6 +616,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       refreshEmailVerification,
       signOutUser,
       lookupAres,
+      checkVatDic,
       fetchFioTransactions,
       extractAiDeliveryNote,
       notify,
@@ -574,9 +646,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
       movements,
       clients,
       invoices,
+      expenses,
+      expensesStorageMode,
       bankTransactions,
       lowStockItems,
       overdueInvoices,
+      overdueExpenses,
       totalAlertCount,
       signInWithGoogle,
       signInWithEmail,
@@ -586,6 +661,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       refreshEmailVerification,
       signOutUser,
       lookupAres,
+      checkVatDic,
       fetchFioTransactions,
       extractAiDeliveryNote,
       notify,

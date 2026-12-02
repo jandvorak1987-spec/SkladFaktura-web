@@ -11,6 +11,7 @@ import {
   LogOut,
   Menu,
   Package,
+  Receipt,
   RotateCcw,
   Settings,
   Sparkles,
@@ -21,7 +22,8 @@ import { AppProvider, useApp } from './context/AppContext';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { AuthScreen, EmailVerificationScreen } from './components/AuthScreen';
 import { getCompanyPalette } from './lib/format';
-import type { AppSection, Client } from './types';
+import type { DropRouteTarget } from './components/DashboardQuickDropzone';
+import type { AiInvoiceDraft, AppSection, Client } from './types';
 
 const DashboardView = lazy(() =>
   import('./components/DashboardView').then((m) => ({ default: m.DashboardView }))
@@ -34,6 +36,9 @@ const SmartStockInView = lazy(() =>
 );
 const InvoicesView = lazy(() =>
   import('./components/InvoicesView').then((m) => ({ default: m.InvoicesView }))
+);
+const ExpensesView = lazy(() =>
+  import('./components/ExpensesView').then((m) => ({ default: m.ExpensesView }))
 );
 const BankMatchingView = lazy(() =>
   import('./components/BankMatchingView').then((m) => ({ default: m.BankMatchingView }))
@@ -71,6 +76,7 @@ const NAV_ITEMS: NavItem[] = [
   { id: 'inventory', label: 'Sklad a pohyby', icon: Package },
   { id: 'smart-stock-in', label: 'AI Příjemka', icon: Sparkles },
   { id: 'invoices', label: 'Faktury', icon: FileText },
+  { id: 'expenses', label: 'Náklady & doklady', icon: Receipt },
   { id: 'reports', label: 'Přehledy a DPH', icon: BarChart3 },
   { id: 'bank-matching', label: 'Párování banky', icon: Landmark },
   { id: 'clients', label: 'Klienti (ARES)', icon: Users },
@@ -101,6 +107,11 @@ function WorkspaceShell() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [invoiceCreateTrigger, setInvoiceCreateTrigger] = useState(0);
   const [prefillClient, setPrefillClient] = useState<Client | null>(null);
+  const [pendingDropFiles, setPendingDropFiles] = useState<{
+    files: File[];
+    target: DropRouteTarget;
+  } | null>(null);
+  const [aiInvoiceDraft, setAiInvoiceDraft] = useState<AiInvoiceDraft | null>(null);
 
   if (!authReady) {
     return (
@@ -187,6 +198,20 @@ function WorkspaceShell() {
   const navigate = (target: AppSection) => {
     if (isReadOnlyAccountant && target === 'smart-stock-in') return;
     setSection(target);
+    setMobileMenuOpen(false);
+  };
+
+  const handleRouteDroppedFiles = (files: File[], target: DropRouteTarget) => {
+    if (isReadOnlyAccountant || files.length === 0) return;
+    setPendingDropFiles({ files, target });
+    setSection(target);
+    setMobileMenuOpen(false);
+  };
+
+  const handleApplyAiInvoiceDraft = (draft: AiInvoiceDraft) => {
+    if (isReadOnlyAccountant) return;
+    setAiInvoiceDraft(draft);
+    setSection('invoices');
     setMobileMenuOpen(false);
   };
 
@@ -373,19 +398,47 @@ function WorkspaceShell() {
               <DashboardView
                 onNavigate={navigate}
                 onQuickCreateInvoice={() => openNewInvoice()}
+                onRouteDroppedFiles={handleRouteDroppedFiles}
+                onApplyAiInvoiceDraft={handleApplyAiInvoiceDraft}
               />
             )}
             {section === 'inventory' && <InventoryView onNavigate={navigate} />}
-            {section === 'smart-stock-in' && <SmartStockInView />}
+            {section === 'smart-stock-in' && (
+              <SmartStockInView
+                initialFiles={
+                  pendingDropFiles?.target === 'smart-stock-in' ? pendingDropFiles.files : null
+                }
+                onConsumeInitialFiles={() => setPendingDropFiles(null)}
+              />
+            )}
             {section === 'invoices' && (
               <InvoicesView
                 initialCreateTrigger={invoiceCreateTrigger}
                 prefillClient={prefillClient}
                 onClearPrefillClient={() => setPrefillClient(null)}
+                initialAiDraft={aiInvoiceDraft}
+                onConsumeAiDraft={() => setAiInvoiceDraft(null)}
+              />
+            )}
+            {section === 'expenses' && (
+              <ExpensesView
+                initialFiles={
+                  pendingDropFiles?.target === 'expenses' ? pendingDropFiles.files : null
+                }
+                onConsumeInitialFiles={() => setPendingDropFiles(null)}
               />
             )}
             {section === 'reports' && <ReportsVatView />}
-            {section === 'bank-matching' && <BankMatchingView />}
+            {section === 'bank-matching' && (
+              <BankMatchingView
+                initialFile={
+                  pendingDropFiles?.target === 'bank-matching'
+                    ? (pendingDropFiles.files[0] ?? null)
+                    : null
+                }
+                onConsumeInitialFile={() => setPendingDropFiles(null)}
+              />
+            )}
             {section === 'clients' && (
               <ClientsView onCreateInvoiceForClient={(c) => openNewInvoice(c)} />
             )}

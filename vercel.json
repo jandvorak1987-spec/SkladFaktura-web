@@ -10,8 +10,22 @@
       "maxDuration": 60
     },
     "api/b2b-webhook.js": {
-      "maxDuration": 30,
-      "includeFiles": "shared/fonts/**"
+      "maxDuration": 30
+    },
+    "api/vat-check.js": {
+      "maxDuration": 20
+    },
+    "api/send-email.js": {
+      "maxDuration": 20
+    },
+    "api/ai-expense-import.js": {
+      "maxDuration": 60
+    },
+    "api/ai-invoice-prompt.js": {
+      "maxDuration": 60
+    },
+    "api/ares-search.js": {
+      "maxDuration": 20
     }
   },
   "rewrites": [

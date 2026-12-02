@@ -299,13 +299,136 @@ export const INVOICE_TEMPLATES: {
   { id: 'EXECUTIVE_SIDEBAR', labelCz: 'Manažerský sloupec', subtitleCz: 'Vertikální akcent a zvýrazněné shrnutí úhrady' },
 ];
 
+export type ExpenseDocumentType = 'RECEIVED_INVOICE' | 'RECEIPT' | 'PROFORMA' | 'CREDIT_NOTE' | 'OTHER';
+export type ExpenseStatus = 'UNPAID' | 'PAID' | 'CANCELLED';
+export type ExpenseCategory =
+  | 'ZBOZI'
+  | 'NAJEM'
+  | 'ENERGIE'
+  | 'SLUZBY'
+  | 'MARKETING'
+  | 'DOPRAVA'
+  | 'PHM'
+  | 'IT_TELEKOM'
+  | 'POPLATKY'
+  | 'MZDY'
+  | 'OSTATNI';
+
+export interface Expense {
+  id: string;
+  workspaceId: string;
+  memberEmails: string[];
+  companyId: string;
+  documentType: ExpenseDocumentType;
+  category: ExpenseCategory;
+  documentNumber: string;
+  variableSymbol: string;
+  supplierName: string;
+  supplierIco: string;
+  supplierDic: string;
+  supplierBankAccount: string;
+  issueDate: string;
+  taxDate: string;
+  dueDate: string;
+  paymentMethod: PaymentMethod;
+  status: ExpenseStatus;
+  currency: string;
+  exchangeRate: number;
+  amountWithoutVat: number;
+  vatRate: number;
+  vatAmount: number;
+  totalWithVat: number;
+  base21?: number;
+  vat21?: number;
+  base12?: number;
+  vat12?: number;
+  base0?: number;
+  reverseCharge?: boolean;
+  deductibleVat: boolean;
+  paidDate: string;
+  matchedTransactionId: string;
+  description: string;
+  note: string;
+  sourceFileName?: string;
+  createdAt?: Timestamp | null;
+  updatedAt?: Timestamp | null;
+}
+
+export interface VatCheckResult {
+  dic: string;
+  countryCode: string;
+  isCzech: boolean;
+  checkedAt: string;
+  adis?: {
+    available: boolean;
+    status: 'RELIABLE' | 'UNRELIABLE' | 'NOT_FOUND' | 'ERROR';
+    unreliableSince?: string;
+    taxOfficeCode?: string;
+    publishedAccounts: string[];
+    accountVerified?: boolean | null;
+    error?: string;
+  };
+  vies?: {
+    available: boolean;
+    valid: boolean | null;
+    name?: string;
+    address?: string;
+    requestDate?: string;
+    error?: string;
+  };
+}
+
+export interface EmailConfigStatus {
+  configured: boolean;
+  provider: 'SMTP' | 'RESEND' | 'NONE';
+  fromAddress: string;
+}
+
+export interface AresClientCandidate {
+  ico: string;
+  dic: string;
+  name: string;
+  street: string;
+  city: string;
+  zip: string;
+  email?: string;
+  clientId?: string;
+  source: 'ADDRESS_BOOK' | 'ARES';
+}
+
+export interface AiInvoiceDraft {
+  documentType: InvoiceDocumentType;
+  matchedClientId?: string;
+  clientName: string;
+  clientIco: string;
+  clientDic: string;
+  clientStreet: string;
+  clientCity: string;
+  clientZip: string;
+  clientEmail: string;
+  issueDate: string;
+  dueDate: string;
+  paymentMethod: PaymentMethod;
+  currency: string;
+  exchangeRate: number;
+  reverseCharge: boolean;
+  note: string;
+  items: InvoiceLineItem[];
+  aresEnriched?: boolean;
+  clientCandidates?: AresClientCandidate[];
+  aresTotalMatches?: number;
+  clientSearchQuery?: string;
+}
+
 export type AppSection =
   | 'dashboard'
   | 'inventory'
   | 'smart-stock-in'
   | 'invoices'
+  | 'expenses'
+  | 'reports'
   | 'bank-matching'
   | 'clients'
-  | 'reports'
   | 'alerts'
   | 'settings';
+

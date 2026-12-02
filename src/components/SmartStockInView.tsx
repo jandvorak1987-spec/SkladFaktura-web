@@ -74,7 +74,15 @@ interface QueuedStockInDoc {
   note: ExtractedDeliveryNote;
 }
 
-export function SmartStockInView() {
+interface SmartStockInViewProps {
+  initialFiles?: File[] | null;
+  onConsumeInitialFiles?: () => void;
+}
+
+export function SmartStockInView({
+  initialFiles,
+  onConsumeInitialFiles,
+}: SmartStockInViewProps = {}) {
   const {
     workspace,
     activeCompany,
@@ -88,6 +96,7 @@ export function SmartStockInView() {
 
   const palette = getCompanyPalette(activeCompany?.accentIndex);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const consumedFilesRef = useRef<File[] | null>(null);
 
   const [mode, setMode] = useState<InputMode>('FILE');
   const [engine, setEngine] = useState<ProcessingEngine>('LOCAL');
@@ -534,10 +543,8 @@ export function SmartStockInView() {
     };
   };
 
-  const handleFilesSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const fileList = Array.from(e.target.files || []);
+  const processSelectedFiles = async (fileList: File[]) => {
     if (fileList.length === 0) return;
-    e.target.value = '';
 
     setExtracting(true);
     setLastExtractError(null);
@@ -575,6 +582,22 @@ export function SmartStockInView() {
       setProgressText('');
     }
   };
+
+  const handleFilesSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const fileList = Array.from(e.target.files || []);
+    if (fileList.length === 0) return;
+    e.target.value = '';
+    await processSelectedFiles(fileList);
+  };
+
+  useEffect(() => {
+    if (!initialFiles || initialFiles.length === 0) return;
+    if (consumedFilesRef.current === initialFiles) return;
+    consumedFilesRef.current = initialFiles;
+    setMode('FILE');
+    onConsumeInitialFiles?.();
+    void processSelectedFiles(initialFiles);
+  }, [initialFiles]);
 
   const handleRetryLastFile = async () => {
     if (!lastFilePayload || extracting) return;

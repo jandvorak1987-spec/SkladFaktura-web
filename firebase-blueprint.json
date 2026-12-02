@@ -245,6 +245,48 @@
         "message", "matchedInvoiceId", "matchedInvoiceNumber", "matchStatus",
         "source", "createdAt", "updatedAt"
       ]
+    },
+    "Expense": {
+      "title": "Expense",
+      "description": "Received supplier invoice, receipt, or non-stock operating expense with VAT deduction and outgoing bank matching.",
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string" },
+        "memberEmails": { "type": "array" },
+        "companyId": { "type": "string" },
+        "documentType": { "type": "string", "enum": ["RECEIVED_INVOICE", "RECEIPT", "PROFORMA", "CREDIT_NOTE", "OTHER"] },
+        "category": { "type": "string" },
+        "documentNumber": { "type": "string" },
+        "variableSymbol": { "type": "string" },
+        "supplierName": { "type": "string" },
+        "supplierIco": { "type": "string" },
+        "supplierDic": { "type": "string" },
+        "supplierBankAccount": { "type": "string" },
+        "issueDate": { "type": "string" },
+        "taxDate": { "type": "string" },
+        "dueDate": { "type": "string" },
+        "paymentMethod": { "type": "string", "enum": ["BANK_TRANSFER", "CASH", "CARD"] },
+        "status": { "type": "string", "enum": ["UNPAID", "PAID", "CANCELLED"] },
+        "currency": { "type": "string" },
+        "exchangeRate": { "type": "number" },
+        "amountWithoutVat": { "type": "number" },
+        "vatRate": { "type": "integer" },
+        "vatAmount": { "type": "number" },
+        "totalWithVat": { "type": "number" },
+        "deductibleVat": { "type": "boolean" },
+        "paidDate": { "type": "string" },
+        "matchedTransactionId": { "type": "string" },
+        "description": { "type": "string" },
+        "note": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "workspaceId", "memberEmails", "companyId", "documentType", "category",
+        "documentNumber", "variableSymbol", "supplierName", "issueDate", "taxDate",
+        "dueDate", "paymentMethod", "status", "currency", "exchangeRate",
+        "amountWithoutVat", "vatRate", "vatAmount", "totalWithVat", "deductibleVat"
+      ]
     }
   },
   "firestore": {
@@ -282,7 +324,11 @@
     },
     "/workspaces/{workspaceId}/bankTransactions/{txId}": {
       "schema": { "$ref": "#/entities/BankTransaction" },
-      "description": "Bank transactions synced from Fio API or GPC/CSV statements for invoice matching"
+      "description": "Bank transactions synced from Fio API or GPC/CSV/MT940/CAMT.053 statements for invoice & expense matching"
+    },
+    "/workspaces/{workspaceId}/expenses/{expenseId}": {
+      "schema": { "$ref": "#/entities/Expense" },
+      "description": "Received supplier invoices, receipts, and operating expenses with input VAT deduction"
     }
   }
 }

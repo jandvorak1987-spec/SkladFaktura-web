@@ -1,10 +1,12 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Ban,
   CheckCircle2,
   Landmark,
   Link2,
   Loader2,
+  Mail,
+  Receipt,
   RefreshCw,
   Upload,
   Wand2,
@@ -18,16 +20,28 @@ import {
   importAndMatchBankTransactions,
   pairTransactionToInvoice,
 } from '../lib/firestoreService';
+import { pairOutgoingTransactionToExpense } from '../lib/expenseService';
 import { formatCzk, formatDateCz, getCompanyPalette, round2 } from '../lib/format';
-import type { BankMatchStatus, BankTransaction, Invoice } from '../types';
+import type { BankMatchStatus, BankTransaction, Expense, Invoice } from '../types';
 
 type FilterStatus = 'ALL' | BankMatchStatus;
 
-export function BankMatchingView() {
+interface BankMatchingViewProps {
+  initialFile?: File | null;
+  onConsumeInitialFile?: () => void;
+}
+
+export function BankMatchingView({
+  initialFile,
+  onConsumeInitialFile,
+}: BankMatchingViewProps = {}) {
   const {
     workspace,
     activeCompany,
     invoices,
+    expenses,
+    expensesStorageMode,
+    setLocalExpensesState,
     bankTransactions,
     fetchFioTransactions,
     notify,
@@ -35,6 +49,7 @@ export function BankMatchingView() {
 
   const palette = getCompanyPalette(activeCompany?.accentIndex);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const consumedFileRef = useRef<File | null>(null);
 
   const [statusFilter, setStatusFilter] = useState<FilterStatus>('ALL');
   const [syncingFio, setSyncingFio] = useState(false);
@@ -42,6 +57,8 @@ export function BankMatchingView() {
   const [importingPreview, setImportingPreview] = useState(false);
 
   const [preview, setPreview] = useState<StatementImportPreview | null>(null);
+  const [avizoOpen, setAvizoOpen] = useState(false);
+  const [avizoText, setAvizoText] = useState('');
   const [pairingTx, setPairingTx] = useState<BankTransaction | null>(null);
   const [pairingBusy, setPairingBusy] = useState(false);
 
@@ -56,6 +73,14 @@ export function BankMatchingView() {
         (i) => (!activeCompany || i.companyId === activeCompany.id) && i.status === 'ISSUED'
       ),
     [invoices, activeCompany]
+  );
+
+  const unpaidCompanyExpenses = useMemo(
+    () =>
+      expenses.filter(
+        (e) => (!activeCompany || e.companyId === activeCompany.id) && e.status === 'UNPAID'
+      ),
+    [expenses, activeCompany]
   );
 
   const filteredTx = useMemo(() => {
@@ -106,10 +131,8 @@ export function BankMatchingView() {
     }
   };
 
-  const handleStatementFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file || !activeCompany) return;
-    e.target.value = '';
+  const processStatementFile = async (file: File) => {
+    if (!activeCompany) return;
 
     try {
       const [buffer, { decodeBankFileBuffer, buildStatementImportPreview }] = await Promise.all([
@@ -123,14 +146,61 @@ export function BankMatchingView() {
         companyId: activeCompany.id,
         existingTransactions: companyTx,
         unpaidCompanyInvoices,
+        unpaidCompanyExpenses,
       });
       if (result.totalParsed === 0) {
-        notify('V souboru nebyly rozpoznány žádné bankovní transakce (.gpc / .abo / .csv).', 'error');
+        notify(
+          'V souboru nebyly rozpoznány žádné transakce (.gpc / .abo / .csv / MT940 .sta / CAMT.053 .xml).',
+          'error'
+        );
         return;
       }
       setPreview(result);
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Načtení výpisu selhalo.', 'error');
+    }
+  };
+
+  const handleStatementFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    e.target.value = '';
+    await processStatementFile(file);
+  };
+
+  useEffect(() => {
+    if (!initialFile || !activeCompany) return;
+    if (consumedFileRef.current === initialFile) return;
+    consumedFileRef.current = initialFile;
+    onConsumeInitialFile?.();
+    void processStatementFile(initialFile);
+  }, [initialFile, activeCompany]);
+
+  const handleParseAvizo = async () => {
+    if (!activeCompany || !avizoText.trim()) return;
+    try {
+      const { buildStatementImportPreview } = await import('../lib/bankParser');
+      const result = buildStatementImportPreview({
+        rawContent: avizoText,
+        fileName: 'bankovni_avizo.txt',
+        companyId: activeCompany.id,
+        existingTransactions: companyTx,
+        unpaidCompanyInvoices,
+        unpaidCompanyExpenses,
+        forceFormat: 'AVIZO',
+      });
+      if (result.totalParsed === 0) {
+        notify(
+          'V textu avíza se nepodařilo rozpoznat částku. Zkontrolujte, zda text obsahuje částku (např. 12 500,00 CZK) a ideálně VS.',
+          'error'
+        );
+        return;
+      }
+      setAvizoOpen(false);
+      setAvizoText('');
+      setPreview(result);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Rozpoznání avíza selhalo.', 'error');
     }
   };
 
@@ -149,8 +219,24 @@ export function BankMatchingView() {
         newTransactions: preview.newTransactions,
         unpaidCompanyInvoices,
       });
+
+      const formatLabel =
+        preview.format === 'MT940'
+          ? 'MT940'
+          : preview.format === 'CAMT053'
+            ? 'CAMT.053 XML'
+            : preview.format === 'GATEWAY_CSV'
+              ? 'Platební brána CSV'
+              : preview.format === 'AVIZO'
+                ? 'E-mail avízo'
+                : preview.format;
+
       notify(
-        `Importováno ${importedCount} pohybů (${preview.format}), automaticky spárováno ${matchedCount} faktur.`
+        `Importováno ${importedCount} pohybů (${formatLabel}), spárováno ${matchedCount} vydaných faktur.${
+          preview.autoMatchedExpensesCount > 0
+            ? ` Klikněte na „Spárovat podle VS“ pro dopárování ${preview.autoMatchedExpensesCount} nákladů.`
+            : ''
+        }`
       );
       setPreview(null);
     } catch (err) {
@@ -164,15 +250,42 @@ export function BankMatchingView() {
     if (!workspace) return;
     setAutoMatching(true);
     try {
-      const matched = await autoMatchUnmatchedTransactionsByVs({
+      const unmatched = companyTx.filter((t) => t.matchStatus === 'UNMATCHED');
+      const matchedInvoices = await autoMatchUnmatchedTransactionsByVs({
         workspaceId: workspace.id,
-        unmatchedTransactions: companyTx.filter((t) => t.matchStatus === 'UNMATCHED'),
+        unmatchedTransactions: unmatched,
         unpaidCompanyInvoices,
       });
-      if (matched > 0) {
-        notify(`Automaticky spárováno ${matched} plateb podle variabilního symbolu.`);
+
+      let matchedExpenses = 0;
+      const { findBestMatchingExpense } = await import('../lib/bankParser');
+      const remainingExpenses = [...unpaidCompanyExpenses];
+      for (const tx of unmatched) {
+        if (tx.amount >= 0) continue;
+        const match = findBestMatchingExpense(tx, remainingExpenses);
+        if (!match) continue;
+        const res = await pairOutgoingTransactionToExpense({
+          workspace,
+          tx,
+          expense: match,
+          preferLocalFallback: expensesStorageMode === 'local',
+        });
+        if (!res.savedToCloud) {
+          setLocalExpensesState((prev) =>
+            prev.map((item) => (item.id === res.expense.id ? res.expense : item))
+          );
+        }
+        const idx = remainingExpenses.findIndex((e) => e.id === match.id);
+        if (idx >= 0) remainingExpenses.splice(idx, 1);
+        matchedExpenses += 1;
+      }
+
+      if (matchedInvoices > 0 || matchedExpenses > 0) {
+        notify(
+          `Automaticky spárováno: ${matchedInvoices} vydaných faktur a ${matchedExpenses} přijatých nákladů.`
+        );
       } else {
-        notify('Nenalezeny žádné další shody podle variabilního symbolu.', 'info');
+        notify('Nenalezeny žádné další shody podle variabilního symbolu ani částky.', 'info');
       }
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Automatické párování selhalo.', 'error');
@@ -194,6 +307,30 @@ export function BankMatchingView() {
       setPairingTx(null);
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Ruční spárování selhalo.', 'error');
+    } finally {
+      setPairingBusy(false);
+    }
+  };
+
+  const handleManualPairExpense = async (expense: Expense) => {
+    if (!workspace || !pairingTx) return;
+    setPairingBusy(true);
+    try {
+      const res = await pairOutgoingTransactionToExpense({
+        workspace,
+        tx: pairingTx,
+        expense,
+        preferLocalFallback: expensesStorageMode === 'local',
+      });
+      if (!res.savedToCloud) {
+        setLocalExpensesState((prev) =>
+          prev.map((item) => (item.id === res.expense.id ? res.expense : item))
+        );
+      }
+      notify(`Odchozí platba spárována s nákladem ${expense.documentNumber || expense.supplierName}.`);
+      setPairingTx(null);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Spárování s nákladem selhalo.', 'error');
     } finally {
       setPairingBusy(false);
     }
@@ -227,17 +364,26 @@ export function BankMatchingView() {
           <input
             ref={fileInputRef}
             type="file"
-            accept=".gpc,.abo,.csv,.txt"
+            accept=".gpc,.abo,.csv,.txt,.sta,.mt940,.xml"
             onChange={handleStatementFile}
             className="hidden"
           />
           <button
             type="button"
             onClick={() => fileInputRef.current?.click()}
+            title="Podporuje ABO/GPC, CSV bank i platebních bran (Stripe, Comgate, GoPay), SWIFT MT940 (.sta) a ISO 20022 CAMT.053 (.xml)"
             className="inline-flex items-center gap-2 px-3.5 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg whitespace-nowrap"
           >
             <Upload className="w-4 h-4" />
-            Nahrát výpis (.gpc / .csv)
+            Nahrát výpis (GPC / CSV / MT940 / CAMT)
+          </button>
+          <button
+            type="button"
+            onClick={() => setAvizoOpen(true)}
+            className="inline-flex items-center gap-2 px-3.5 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg whitespace-nowrap"
+          >
+            <Mail className="w-4 h-4" />
+            Vložit bankovní avízo
           </button>
           <button
             type="button"
@@ -296,11 +442,13 @@ export function BankMatchingView() {
         </div>
 
         <p className="text-xs text-slate-500 tabular-nums">
-          Otevřených neuhrazených faktur firmy: <strong className="text-slate-900">{unpaidCompanyInvoices.length}</strong>
+          Neuhrazené faktury: <strong className="text-slate-900">{unpaidCompanyInvoices.length}</strong>
+          {' · '}
+          Neuhrazené náklady: <strong className="text-slate-900">{unpaidCompanyExpenses.length}</strong>
         </p>
       </div>
 
-      {/* Preview box for uploaded GPC/CSV statement */}
+      {/* Preview box for uploaded statement */}
       {preview && (
         <div className="bg-white border border-slate-300 rounded-xl overflow-hidden">
           <div className="p-4 bg-slate-50 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -310,7 +458,8 @@ export function BankMatchingView() {
               </h3>
               <p className="text-xs text-slate-600 mt-0.5 tabular-nums">
                 Celkem {preview.totalParsed} pohybů · {preview.newTransactions.length} nových ·{' '}
-                {preview.duplicateCount} duplicit · {preview.autoMatchedCount} připraveno k automatickému spárování
+                {preview.duplicateCount} duplicit · {preview.autoMatchedCount} faktur a{' '}
+                {preview.autoMatchedExpensesCount} nákladů ke spárování
               </p>
             </div>
             <div className="flex items-center gap-2">
@@ -367,6 +516,10 @@ export function BankMatchingView() {
                     ) : row.matchedInvoice ? (
                       <span className="text-emerald-700 font-medium">
                         Spáruje s FA {row.matchedInvoice.invoiceNumber}
+                      </span>
+                    ) : row.matchedExpense ? (
+                      <span className="text-indigo-700 font-medium">
+                        Shoda s nákladem {row.matchedExpense.documentNumber || row.matchedExpense.supplierName}
                       </span>
                     ) : (
                       <span className="text-slate-500">Nový pohyb</span>
@@ -433,7 +586,9 @@ export function BankMatchingView() {
                       {tx.matchStatus === 'MATCHED' ? (
                         <span className="inline-flex items-center gap-1 text-emerald-700 font-medium">
                           <CheckCircle2 className="w-3.5 h-3.5" />
-                          FA {tx.matchedInvoiceNumber}
+                          {tx.matchedInvoiceNumber?.startsWith('NÁKLAD')
+                            ? tx.matchedInvoiceNumber
+                            : `FA ${tx.matchedInvoiceNumber}`}
                         </span>
                       ) : tx.matchStatus === 'IGNORED' ? (
                         <span className="text-slate-400">Ignorováno</span>
@@ -444,14 +599,23 @@ export function BankMatchingView() {
                     <td className="py-3 px-4 text-right whitespace-nowrap">
                       {tx.matchStatus === 'UNMATCHED' && (
                         <div className="inline-flex items-center gap-1">
-                          {tx.amount > 0 && (
+                          {tx.amount > 0 ? (
                             <button
                               type="button"
                               onClick={() => setPairingTx(tx)}
                               className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-md"
                             >
                               <Link2 className="w-3.5 h-3.5" />
-                              Spárovat
+                              Spárovat FA
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setPairingTx(tx)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-indigo-800 bg-indigo-50 border border-indigo-200 hover:bg-indigo-100 rounded-md"
+                            >
+                              <Receipt className="w-3.5 h-3.5" />
+                              Spárovat náklad
                             </button>
                           )}
                           <button
@@ -473,17 +637,72 @@ export function BankMatchingView() {
         )}
       </div>
 
-      {/* Modal: Manual Pairing */}
+      {/* Modal: Paste Bank Email Avízo */}
+      {avizoOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
+          <div className="w-full max-w-lg bg-white border border-slate-200 rounded-xl p-6 space-y-4">
+            <div className="flex items-start justify-between gap-3 border-b border-slate-100 pb-3">
+              <div>
+                <h3 className="text-base font-semibold text-slate-900">
+                  Vložit bankovní e-mail avízo
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Podporuje české banky (ČSOB, KB, ČS, Raiffeisenbank, Moneta, Air Bank, Creditas)
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setAvizoOpen(false)}
+                className="p-1 text-slate-400 hover:text-slate-700"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <textarea
+              rows={8}
+              value={avizoText}
+              onChange={(e) => setAvizoText(e.target.value)}
+              placeholder="Zkopírujte sem text notifikačního e-mailu z banky (částka, datum, variabilní symbol, protiúčet)…"
+              className="w-full px-3 py-2 text-xs font-mono border border-slate-200 rounded-lg"
+            />
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setAvizoOpen(false)}
+                className="px-4 py-2 text-xs font-medium text-slate-600 hover:text-slate-900"
+              >
+                Zrušit
+              </button>
+              <button
+                type="button"
+                disabled={!avizoText.trim()}
+                onClick={handleParseAvizo}
+                style={{ backgroundColor: palette.primary }}
+                className="px-4 py-2 text-xs font-medium text-white rounded-lg disabled:opacity-50"
+              >
+                Rozpoznat platbu
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Manual Pairing (Incoming -> Invoices, Outgoing -> Expenses) */}
       {pairingTx && (
         <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
           <div className="w-full max-w-lg bg-white border border-slate-200 rounded-xl overflow-hidden">
             <div className="p-5 border-b border-slate-100 flex items-start justify-between gap-4">
               <div>
-                <h3 className="text-base font-semibold text-slate-900">Ruční spárování platby</h3>
+                <h3 className="text-base font-semibold text-slate-900">
+                  {pairingTx.amount >= 0
+                    ? 'Ruční spárování příchozí platby s fakturou'
+                    : 'Ruční spárování odchozí platby s nákladem'}
+                </h3>
                 <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
                   {pairingTx.counterpartyName || pairingTx.counterpartyAccount} ·{' '}
-                  <strong className="text-emerald-700">
-                    +{formatCzk(pairingTx.amount, pairingTx.currency)}
+                  <strong className={pairingTx.amount >= 0 ? 'text-emerald-700' : 'text-slate-900'}>
+                    {pairingTx.amount >= 0 ? '+' : ''}
+                    {formatCzk(pairingTx.amount, pairingTx.currency)}
                   </strong>
                   {pairingTx.variableSymbol ? ` · VS ${pairingTx.variableSymbol}` : ''}
                 </p>
@@ -498,39 +717,74 @@ export function BankMatchingView() {
             </div>
 
             <div className="max-h-96 overflow-y-auto divide-y divide-slate-100">
-              {unpaidCompanyInvoices.length === 0 ? (
+              {pairingTx.amount >= 0 ? (
+                unpaidCompanyInvoices.length === 0 ? (
+                  <div className="p-8 text-center text-sm text-slate-500">
+                    Aktivní firma nemá žádné neuhrazené faktury ke spárování.
+                  </div>
+                ) : (
+                  unpaidCompanyInvoices.map((inv) => {
+                    const remaining = round2(Math.max(0, inv.totalWithVat - inv.paidAmount));
+                    return (
+                      <button
+                        key={inv.id}
+                        type="button"
+                        disabled={pairingBusy}
+                        onClick={() => handleManualPair(inv)}
+                        className="w-full text-left px-5 py-3.5 hover:bg-slate-50 flex items-center justify-between gap-4 transition-colors"
+                      >
+                        <div className="min-w-0">
+                          <p className="text-sm font-medium text-slate-900 truncate">
+                            {inv.clientName}
+                          </p>
+                          <p className="text-xs text-slate-500 tabular-nums">
+                            <span className="font-mono text-slate-700">{inv.invoiceNumber}</span> · VS{' '}
+                            {inv.variableSymbol} · Splatnost {formatDateCz(inv.dueDate)}
+                          </p>
+                        </div>
+                        <div className="text-right shrink-0 tabular-nums">
+                          <p className="text-sm font-semibold text-slate-900">
+                            {formatCzk(remaining, inv.currency)}
+                          </p>
+                          <p className="text-[11px] text-slate-400">Zbývá uhradit</p>
+                        </div>
+                      </button>
+                    );
+                  })
+                )
+              ) : unpaidCompanyExpenses.length === 0 ? (
                 <div className="p-8 text-center text-sm text-slate-500">
-                  Aktivní firma nemá žádné neuhrazené faktury ke spárování.
+                  Aktivní firma nemá žádné neuhrazené přijaté náklady ke spárování.
                 </div>
               ) : (
-                unpaidCompanyInvoices.map((inv) => {
-                  const remaining = round2(Math.max(0, inv.totalWithVat - inv.paidAmount));
-                  return (
-                    <button
-                      key={inv.id}
-                      type="button"
-                      disabled={pairingBusy}
-                      onClick={() => handleManualPair(inv)}
-                      className="w-full text-left px-5 py-3.5 hover:bg-slate-50 flex items-center justify-between gap-4 transition-colors"
-                    >
-                      <div className="min-w-0">
-                        <p className="text-sm font-medium text-slate-900 truncate">
-                          {inv.clientName}
-                        </p>
-                        <p className="text-xs text-slate-500 tabular-nums">
-                          <span className="font-mono text-slate-700">{inv.invoiceNumber}</span> · VS{' '}
-                          {inv.variableSymbol} · Splatnost {formatDateCz(inv.dueDate)}
-                        </p>
-                      </div>
-                      <div className="text-right shrink-0 tabular-nums">
-                        <p className="text-sm font-semibold text-slate-900">
-                          {formatCzk(remaining, inv.currency)}
-                        </p>
-                        <p className="text-[11px] text-slate-400">Zbývá uhradit</p>
-                      </div>
-                    </button>
-                  );
-                })
+                unpaidCompanyExpenses.map((exp) => (
+                  <button
+                    key={exp.id}
+                    type="button"
+                    disabled={pairingBusy}
+                    onClick={() => handleManualPairExpense(exp)}
+                    className="w-full text-left px-5 py-3.5 hover:bg-slate-50 flex items-center justify-between gap-4 transition-colors"
+                  >
+                    <div className="min-w-0">
+                      <p className="text-sm font-medium text-slate-900 truncate">
+                        {exp.supplierName}
+                      </p>
+                      <p className="text-xs text-slate-500 tabular-nums">
+                        <span className="font-mono text-slate-700">
+                          {exp.documentNumber || 'Bez čísla'}
+                        </span>
+                        {exp.variableSymbol ? ` · VS ${exp.variableSymbol}` : ''} · Splatnost{' '}
+                        {formatDateCz(exp.dueDate)}
+                      </p>
+                    </div>
+                    <div className="text-right shrink-0 tabular-nums">
+                      <p className="text-sm font-semibold text-slate-900">
+                        {formatCzk(exp.totalWithVat, exp.currency)}
+                      </p>
+                      <p className="text-[11px] text-slate-400">K úhradě</p>
+                    </div>
+                  </button>
+                ))
               )}
             </div>
           </div>

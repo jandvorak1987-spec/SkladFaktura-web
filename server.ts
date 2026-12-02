@@ -762,6 +762,75 @@ async function startServer() {
   });
 
   // =========================================================================
+  // 6. Czech ADIS Unreliable VAT Payer + EU VIES Validation Proxy (24h TTL cache)
+  // =========================================================================
+  app.all('/api/vat-check', async (req, res) => {
+    try {
+      const mod = await import('./server-lib/vatCheck.js');
+      await mod.handleVatCheckRequest(req, res);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'neznámá chyba';
+      res.status(500).json({ error: `Ověření DPH/VIES selhalo: ${message}` });
+    }
+  });
+
+  // =========================================================================
+  // 7. Direct Invoice & Reminder Email Sender (SMTP / Resend)
+  // =========================================================================
+  app.all('/api/send-email', async (req, res) => {
+    try {
+      const mod = await import('./server-lib/emailSender.js');
+      await mod.handleSendEmailRequest(req, res);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'neznámá chyba';
+      res.status(500).json({ error: `Odeslání e-mailu selhalo: ${message}` });
+    }
+  });
+
+  // =========================================================================
+  // 8. AI Expense / Receipt / Received Invoice OCR (Free-tier Gemini only)
+  // =========================================================================
+  app.post('/api/ai-expense-import', async (req, res) => {
+    try {
+      const mod = await import('./server-lib/expenseAiImport.js');
+      await mod.handleAiExpenseImportRequest(req, res);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'neznámá chyba';
+      res.status(500).json({ error: `AI vytěžení dokladu selhalo: ${message}` });
+    }
+  });
+
+  // =========================================================================
+  // 9. AI 1-Sentence Invoice Draft Generator (Free-tier Gemini only)
+  // =========================================================================
+  app.post('/api/ai-invoice-prompt', async (req, res) => {
+    try {
+      const mod = await import('./server-lib/invoicePromptAi.js');
+      await mod.handleAiInvoicePromptRequest(req, res);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'neznámá chyba';
+      res.status(500).json({ error: `AI příprava návrhu faktury selhala: ${message}` });
+    }
+  });
+
+  app.get('/api/ares-search', async (req, res) => {
+    try {
+      const mod = await import('./server-lib/invoicePromptAi.js');
+      await mod.handleAresSearchRequest(req, res);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'neznámá chyba';
+      res.status(500).json({ error: `Vyhledávání v ARES selhalo: ${message}` });
+    }
+  });
+
+  // Never let unmatched /api/* routes fall through to index.html
+  app.all('/api/*', (req, res) => {
+    res.status(404).json({
+      error: `API endpoint ${req.path} nebyl na serveru nalezen.`,
+    });
+  });
+
+  // =========================================================================
   // Static / Vite Dev Middleware
   // =========================================================================
   if (process.env.NODE_ENV !== 'production') {

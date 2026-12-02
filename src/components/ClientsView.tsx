@@ -6,14 +6,16 @@ import {
   Loader2,
   Plus,
   Search,
+  ShieldCheck,
   Trash2,
   Users,
   X,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
+import { VatCheckPanel } from './VatCheckBadge';
 import { deleteClient, saveClient } from '../lib/firestoreService';
 import { getCompanyPalette } from '../lib/format';
-import type { Client } from '../types';
+import type { Client, VatCheckResult } from '../types';
 
 interface ClientsViewProps {
   onCreateInvoiceForClient: (client: Client) => void;
@@ -49,13 +51,15 @@ const EMPTY_CLIENT: ClientFormState = {
 };
 
 export function ClientsView({ onCreateInvoiceForClient }: ClientsViewProps) {
-  const { workspace, activeCompany, clients, lookupAres, notify } = useApp();
+  const { workspace, activeCompany, clients, lookupAres, checkVatDic, notify } = useApp();
   const palette = getCompanyPalette(activeCompany?.accentIndex);
 
   const [search, setSearch] = useState('');
   const deferredSearch = useDeferredValue(search);
   const [form, setForm] = useState<ClientFormState | null>(null);
   const [aresLoading, setAresLoading] = useState(false);
+  const [vatBusy, setVatBusy] = useState(false);
+  const [vatCheckResult, setVatCheckResult] = useState<VatCheckResult | null>(null);
   const [saving, setSaving] = useState(false);
 
   const filtered = useMemo(() => {
@@ -71,6 +75,28 @@ export function ClientsView({ onCreateInvoiceForClient }: ClientsViewProps) {
     );
   }, [clients, deferredSearch]);
 
+  const runVatCheck = async (dicInput: string, bankAccountInput?: string) => {
+    const clean = dicInput.replace(/\s+/g, '').toUpperCase();
+    if (!/^[A-Z]{2}[A-Z0-9]{2,14}$/.test(clean)) {
+      notify('Zadejte platné DIČ (např. CZ27082440 nebo SK2020123456).', 'error');
+      return;
+    }
+    setVatBusy(true);
+    try {
+      const res = await checkVatDic(clean, bankAccountInput);
+      setVatCheckResult(res);
+      if (res.adis?.status === 'UNRELIABLE') {
+        notify(`POZOR: ${clean} je NESPOLEHLIVÝ PLÁTCE DPH!`, 'error');
+      } else if (res.adis?.status === 'RELIABLE' || res.vies?.valid) {
+        notify(`DIČ ${clean} úspěšně ověřeno.`);
+      }
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Lustrace DIČ selhala.', 'error');
+    } finally {
+      setVatBusy(false);
+    }
+  };
+
   const handleAresLookup = async () => {
     if (!form) return;
     const ico = form.ico.replace(/\D/g, '');
@@ -79,18 +105,23 @@ export function ClientsView({ onCreateInvoiceForClient }: ClientsViewProps) {
       return;
     }
     setAresLoading(true);
+    setVatCheckResult(null);
     try {
       const subject = await lookupAres(ico);
+      const nextDic = subject.dic || form.dic;
       setForm({
         ...form,
         ico: subject.ico,
-        dic: subject.dic || form.dic,
+        dic: nextDic,
         name: subject.name || form.name,
         street: subject.street || form.street,
         city: subject.city || form.city,
         zip: subject.zip || form.zip,
       });
       notify(`Údaje z ARES načteny: ${subject.name}`);
+      if (nextDic && /^[A-Z]{2}[A-Z0-9]{2,14}$/.test(nextDic.replace(/\s+/g, '').toUpperCase())) {
+        void runVatCheck(nextDic, form.bankAccount);
+      }
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Dotaz na ARES selhal.', 'error');
     } finally {
@@ -138,7 +169,10 @@ export function ClientsView({ onCreateInvoiceForClient }: ClientsViewProps) {
 
         <button
           type="button"
-          onClick={() => setForm({ ...EMPTY_CLIENT })}
+          onClick={() => {
+            setVatCheckResult(null);
+            setForm({ ...EMPTY_CLIENT });
+          }}
           style={{ backgroundColor: palette.primary }}
           className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-white rounded-lg hover:opacity-95 self-start md:self-auto whitespace-nowrap"
         >
@@ -219,7 +253,8 @@ export function ClientsView({ onCreateInvoiceForClient }: ClientsViewProps) {
                         </button>
                         <button
                           type="button"
-                          onClick={() =>
+                          onClick={() => {
+                            setVatCheckResult(null);
                             setForm({
                               id: client.id,
                               name: client.name,
@@ -233,8 +268,8 @@ export function ClientsView({ onCreateInvoiceForClient }: ClientsViewProps) {
                               phone: client.phone,
                               bankAccount: client.bankAccount,
                               notes: client.notes,
-                            })
-                          }
+                            });
+                          }}
                           className="p-1.5 text-slate-500 hover:text-slate-900 rounded-md"
                         >
                           <Edit3 className="w-4 h-4" />
@@ -320,11 +355,27 @@ export function ClientsView({ onCreateInvoiceForClient }: ClientsViewProps) {
               </div>
 
               <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">DIČ</label>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="block text-xs font-medium text-slate-700">DIČ</label>
+                  <button
+                    type="button"
+                    disabled={vatBusy || !form.dic.trim()}
+                    onClick={() => runVatCheck(form.dic, form.bankAccount)}
+                    className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-700 hover:text-slate-900 disabled:opacity-40"
+                  >
+                    {vatBusy ? (
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                    ) : (
+                      <ShieldCheck className="w-3 h-3 text-emerald-700" />
+                    )}
+                    Ověřit ADIS / VIES
+                  </button>
+                </div>
                 <input
                   type="text"
                   value={form.dic}
                   onChange={(e) => setForm({ ...form, dic: e.target.value })}
+                  placeholder="CZ27082440"
                   className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg"
                 />
               </div>
@@ -338,6 +389,17 @@ export function ClientsView({ onCreateInvoiceForClient }: ClientsViewProps) {
                   className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg"
                 />
               </div>
+
+              {vatCheckResult && (
+                <div className="sm:col-span-2">
+                  <VatCheckPanel
+                    result={vatCheckResult}
+                    onSelectPublishedAccount={(acc) =>
+                      setForm((prev) => (prev ? { ...prev, bankAccount: acc } : prev))
+                    }
+                  />
+                </div>
+              )}
 
               <div className="sm:col-span-2">
                 <label className="block text-xs font-medium text-slate-700 mb-1">Ulice a č.p.</label>

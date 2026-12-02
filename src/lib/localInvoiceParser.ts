@@ -108,11 +108,27 @@ export function parseLocaleNumber(raw: string): number | null {
   let s = raw
     .trim()
     .replace(/\u00A0/g, ' ')
-    .replace(/,-$/g, '')
-    .replace(/(Kč|Kc|CZK|EUR|USD|PLN|GBP|CHF|HUF|€|\$|£|zł|zl|%)$/i, '')
+    .replace(/,-$/g, '');
+
+  // Handle leading negative sign before or after currency symbol ("-£125.00" or "£-125.00")
+  let negative = false;
+  if (s.startsWith('-')) {
+    negative = true;
+    s = s.slice(1).trim();
+  }
+  s = s
+    .replace(/^(?:CZK|EUR|USD|PLN|GBP|CHF|HUF|Kč|Kc|€|\$|£|zł|zl)\s*/i, '')
+    .trim();
+  if (s.startsWith('-')) {
+    negative = true;
+    s = s.slice(1).trim();
+  }
+  s = s
+    .replace(/\s*(?:Kč|Kc|CZK|EUR|USD|PLN|GBP|CHF|HUF|€|\$|£|zł|zl|%)$/i, '')
     .trim();
 
-  if (!s || !/^-?\d[\d\s.,]*$/.test(s)) return null;
+  if (!s || !/^\d[\d\s.,]*$/.test(s)) return null;
+  if (negative) s = `-${s}`;
 
   // Reject pure phone/date/year-like patterns when obviously not a price/qty
   s = s.replace(/\s+/g, '');
@@ -225,7 +241,9 @@ function detectCurrencyAndRate(fullText: string): { currency: string; docRate: n
     }
   }
 
-  // Count currency cues, weighting explicit total lines higher
+  // Note: JS \b only treats ASCII [A-Za-z0-9_] as word chars, so /\bPLN\b/i falsely matched
+  // Czech "plnění" (n -> ě boundary) while /\bKč\b/i failed to match "Kč " (č -> space).
+  // Always use Unicode-aware letter/digit boundaries and case-sensitive ISO codes.
   const scores: Record<string, number> = {
     CZK: 0,
     EUR: 0,
@@ -237,26 +255,37 @@ function detectCurrencyAndRate(fullText: string): { currency: string; docRate: n
   };
 
   const countMatches = (re: RegExp) => (fullText.match(re) || []).length;
-  scores.EUR += countMatches(/\bEUR\b/gi) * 3 + countMatches(/€/g) * 3;
-  scores.USD += countMatches(/\bUSD\b/gi) * 3 + countMatches(/\$/g) * 2;
-  scores.PLN += countMatches(/\bPLN\b/gi) * 3 + countMatches(/\bzł\b/gi) * 3;
-  scores.GBP += countMatches(/\bGBP\b/gi) * 3 + countMatches(/£/g) * 3;
-  scores.CHF += countMatches(/\bCHF\b/gi) * 3;
-  scores.HUF += countMatches(/\bHUF\b/gi) * 3;
-  scores.CZK += countMatches(/\bCZK\b/gi) * 2 + countMatches(/\bKč\b/gi) * 2;
+  scores.CZK +=
+    countMatches(/(?<![\p{L}\p{N}])(?:CZK|Kč|KČ|kč)(?![\p{L}\p{N}])/gu) * 3 +
+    countMatches(/(?<=\d\s*)(?:Kc|kc)(?![\p{L}\p{N}])/gu) * 2;
+  scores.EUR += countMatches(/(?<![\p{L}\p{N}])EUR(?![\p{L}\p{N}])/gu) * 3 + countMatches(/€/g) * 3;
+  scores.USD += countMatches(/(?<![\p{L}\p{N}])USD(?![\p{L}\p{N}])/gu) * 3 + countMatches(/\$/g) * 2;
+  scores.PLN +=
+    countMatches(/(?<![\p{L}\p{N}])PLN(?![\p{L}\p{N}])/gu) * 3 +
+    countMatches(/(?<![\p{L}\p{N}])zł(?![\p{L}\p{N}])/giu) * 3;
+  scores.GBP += countMatches(/(?<![\p{L}\p{N}])GBP(?![\p{L}\p{N}])/gu) * 3 + countMatches(/£/g) * 3;
+  scores.CHF += countMatches(/(?<![\p{L}\p{N}])CHF(?![\p{L}\p{N}])/gu) * 3;
+  scores.HUF += countMatches(/(?<![\p{L}\p{N}])HUF(?![\p{L}\p{N}])/gu) * 3;
 
-  // Check explicit "Měna: EUR" or "Currency: EUR"
-  const explicit = fullText.match(/(?:měna|mena|currency)\s*[:=]?\s*(CZK|EUR|USD|PLN|GBP|CHF|HUF|Kč|€)/i);
+  // Check explicit "Měna: EUR" or "Currency: CZK"
+  const explicit = fullText.match(
+    /(?:měna|mena|currency)\s*[:=]?\s*(CZK|EUR|USD|PLN|GBP|CHF|HUF|Kč|kč|€|zł)(?![\p{L}\p{N}])/iu
+  );
   if (explicit) {
     return { currency: normalizeCurrencyCode(explicit[1]), docRate };
   }
 
-  // Check total line currency ("Celkem k úhradě ... EUR")
-  const totalLineMatch = fullText.match(
-    /(?:celkem\s+k\s+úhradě|celkem\s+k\s+uhrade|total\s+amount|grand\s+total|amount\s+due|celkem\s+s\s+dph)[^\n]{0,40}(EUR|USD|PLN|GBP|CHF|HUF|CZK|Kč|€|\$|£|zł)/i
-  );
-  if (totalLineMatch) {
-    return { currency: normalizeCurrencyCode(totalLineMatch[1]), docRate };
+  // Check total line currency ("Celkem k úhradě ... Kč" or "Total amount ... EUR")
+  const totalLineRe =
+    /(?:celkem\s+k\s+úhradě|celkem\s+k\s+uhrade|k\s+úhradě|k\s+uhrade|total\s+amount|grand\s+total|amount\s+due|celkem\s+s\s+dph)([^\n]{0,50})/gi;
+  for (const m of fullText.matchAll(totalLineRe)) {
+    const tail = m[1] || '';
+    const token = tail.match(
+      /(?<![\p{L}\p{N}])(CZK|Kč|KČ|kč|EUR|USD|PLN|GBP|CHF|HUF|zł)(?![\p{L}\p{N}])|(€|\$|£)/u
+    );
+    if (token) {
+      return { currency: normalizeCurrencyCode(token[1] || token[2]), docRate };
+    }
   }
 
   // Pick highest scoring currency (default CZK)
@@ -506,8 +535,9 @@ function resolvePriceAndVat(
 
 function tokenizeTailNumbers(tail: string): Array<{ raw: string; value: number; isPercent: boolean }> {
   const results: Array<{ raw: string; value: number; isPercent: boolean }> = [];
-  // Match numbers with optional spaces inside thousands ("1 250,50") and optional %
-  const re = /(-?\d{1,3}(?:[ \u00A0]\d{3})+(?:[.,]\d{1,4})?|-?\d+(?:[.,]\d{1,4})?)\s*(%)?/g;
+  // Match numbers with optional leading currency (£, $, €), optional thousands separators (space, comma, dot), and optional %
+  const re =
+    /(?:£|\$|€)?\s*(-?\d{1,3}(?:,\d{3})+(?:\.\d{1,4})?|-?\d{1,3}(?:\.\d{3})+(?:,\d{1,4})?|-?\d{1,3}(?:[ \u00A0]\d{3})+(?:[.,]\d{1,4})?|-?\d+(?:[.,]\d{1,4})?)\s*(%)?/g;
   let m: RegExpExecArray | null;
   while ((m = re.exec(tail)) !== null) {
     const val = parseLocaleNumber(m[1]);
@@ -588,7 +618,7 @@ function parseSingleItemLine(line: string, previousTitleLine?: string): ParsedRo
     for (let i = cols.length - 1; i >= 1; i--) {
       const col = cols[i];
       const isNumCol =
-        /^-?\d[\d\s.,]*\s*(%|Kč|Kc|CZK|EUR|USD|PLN|GBP|CHF|€|\$|£|zł)?$/i.test(col) ||
+        /^(?:(?:£|\$|€|GBP|EUR|USD|CZK|PLN)\s*)?-?\d[\d\s.,]*\s*(?:%|Kč|Kc|CZK|EUR|USD|PLN|GBP|CHF|€|\$|£|zł)?$/i.test(col) ||
         normalizeUnit(col) !== null;
       if (isNumCol) {
         tailParts.unshift(col);

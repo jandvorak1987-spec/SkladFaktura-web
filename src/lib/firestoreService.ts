@@ -260,6 +260,7 @@ async function syncMemberEmailsAcrossWorkspace(
     'clients',
     'invoices',
     'bankTransactions',
+    'expenses',
   ];
 
   const refsWithTs: DocumentReference[] = [];
