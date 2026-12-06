@@ -355,13 +355,76 @@ function incrementInvoiceString(value: string): string {
   return `${prefix}${String(next).padStart(digits.length, '0')}`;
 }
 
+const INTRO_OPEN_TAG = '[[INTRO]]';
+const INTRO_CLOSE_TAG = '[[/INTRO]]';
+
 /**
- * Computes the strictly next sequential invoice number for a company, taking into account
- * both existing invoices of that company AND company.nextInvoiceNumber, guaranteeing no collision.
+ * Extracts optional introText ("Text nad položkami") and clean note from an invoice's note field.
+ * Storing introText inside the whitelisted `note` field ensures 100% compatibility with the shared
+ * Android Firestore database's strict `hasOnly([...])` security rules.
+ */
+export function extractInvoiceIntroAndNote(
+  rawNote?: string | null,
+  directIntroText?: string | null,
+): { introText: string; note: string } {
+  const sourceNote = String(rawNote || '');
+  const trimmedDirect = String(directIntroText || '').trim();
+  const startIdx = sourceNote.indexOf(INTRO_OPEN_TAG);
+  const endIdx = startIdx >= 0 ? sourceNote.indexOf(INTRO_CLOSE_TAG, startIdx + INTRO_OPEN_TAG.length) : -1;
+
+  if (startIdx === 0 && endIdx > startIdx) {
+    const extractedIntro = sourceNote
+      .slice(INTRO_OPEN_TAG.length, endIdx)
+      .trim();
+    const cleanNote = sourceNote
+      .slice(endIdx + INTRO_CLOSE_TAG.length)
+      .replace(/^\r?\n/, '')
+      .trim();
+    return {
+      introText: trimmedDirect || extractedIntro,
+      note: cleanNote,
+    };
+  }
+
+  return {
+    introText: trimmedDirect,
+    note: sourceNote.trim(),
+  };
+}
+
+/**
+ * Packs optional introText + note into a single Firestore-safe `note` string (<= 990 chars).
+ * If introText is empty, returns plain note without any tags.
+ */
+export function packInvoiceNoteWithIntro(
+  note?: string | null,
+  introText?: string | null,
+): string {
+  const cleanedNote = extractInvoiceIntroAndNote(note, '').note.slice(0, 500);
+  const cleanedIntro = String(introText || '')
+    .replaceAll(INTRO_OPEN_TAG, '')
+    .replaceAll(INTRO_CLOSE_TAG, '')
+    .trim()
+    .slice(0, 460);
+
+  if (!cleanedIntro) {
+    return cleanedNote;
+  }
+  const tagged = `${INTRO_OPEN_TAG}${cleanedIntro}${INTRO_CLOSE_TAG}`;
+  if (!cleanedNote) {
+    return tagged.slice(0, 990);
+  }
+  return `${tagged}\n${cleanedNote}`.slice(0, 990);
+}
+
+/**
+ * Computes the strictly next sequential invoice number for a company, continuing directly
+ * from where the latest issued invoice of that company ended (matching its series and padding),
+ * and guaranteeing zero collision with any existing invoice number.
  */
 export function computeNextSequentialInvoiceNumber(
   c: Pick<Company, 'invoicePrefix' | 'nextInvoiceNumber'>,
-  companyInvoices: Pick<Invoice, 'invoiceNumber' | 'documentType' | 'issueDate'>[],
+  companyInvoices: Pick<Invoice, 'invoiceNumber' | 'documentType' | 'issueDate' | 'createdAt'>[],
 ): string {
   const prefix = (c.invoicePrefix || '').trim();
   const usedSet = new Set(
@@ -371,59 +434,69 @@ export function computeNextSequentialInvoiceNumber(
   );
 
   const standardInvoices = companyInvoices.filter(
-    (inv) => (!inv.documentType || inv.documentType === 'INVOICE') && (inv.invoiceNumber || '').trim().length > 0,
+    (inv) =>
+      (!inv.documentType || inv.documentType === 'INVOICE') &&
+      (inv.invoiceNumber || '').trim().length > 0,
   );
 
-  // 1) Find existing standard invoices matching company.invoicePrefix + numeric suffix
-  let maxMatchedSeq = 0;
-  let matchedPadWidth = 4;
-  let hasPrefixMatch = false;
-
-  if (prefix) {
-    for (const inv of standardInvoices) {
-      const num = inv.invoiceNumber.trim();
-      if (num.startsWith(prefix)) {
-        const rest = num.slice(prefix.length);
-        if (/^\d+$/.test(rest)) {
-          hasPrefixMatch = true;
-          const parsed = parseInt(rest, 10);
-          if (parsed > maxMatchedSeq) {
-            maxMatchedSeq = parsed;
-            matchedPadWidth = Math.max(4, rest.length);
-          }
-        }
-      }
-    }
-  }
-
   let candidate: string;
-  if (hasPrefixMatch) {
-    const nextSeq = Math.max(c.nextInvoiceNumber || 1, maxMatchedSeq + 1);
-    candidate = `${prefix}${String(nextSeq).padStart(matchedPadWidth, '0')}`;
-  } else if (standardInvoices.length > 0) {
-    const sorted = [...standardInvoices].sort((a, b) => {
+
+  if (standardInvoices.length > 0) {
+    // 1) Identify the most recently created/issued standard invoice so we continue its exact series
+    const sortedLatest = [...standardInvoices].sort((a, b) => {
+      const createdCmp = timestampToMs(b.createdAt) - timestampToMs(a.createdAt);
+      if (createdCmp !== 0) return createdCmp;
       const dateCmp = (b.issueDate || '').localeCompare(a.issueDate || '');
       if (dateCmp !== 0) return dateCmp;
       return (b.invoiceNumber || '').localeCompare(a.invoiceNumber || '', undefined, { numeric: true });
     });
-    const latestMatch = sorted[0].invoiceNumber.trim().match(/^(.*?)(\d+)$/);
-    if (latestMatch) {
-      const seriesPrefix = latestMatch[1];
-      let maxVal = parseInt(latestMatch[2], 10);
-      let padWidth = latestMatch[2].length;
+
+    const latestNum = sortedLatest[0].invoiceNumber.trim();
+    const matchesCompanyPrefix =
+      prefix.length > 0 &&
+      latestNum.startsWith(prefix) &&
+      /^\d+$/.test(latestNum.slice(prefix.length));
+
+    if (matchesCompanyPrefix) {
+      let maxSeq = 0;
+      let padWidth = Math.max(4, latestNum.slice(prefix.length).length);
       for (const inv of standardInvoices) {
-        const m = inv.invoiceNumber.trim().match(/^(.*?)(\d+)$/);
-        if (m && m[1] === seriesPrefix) {
-          const val = parseInt(m[2], 10);
-          if (val > maxVal) {
-            maxVal = val;
-            padWidth = Math.max(padWidth, m[2].length);
+        const num = inv.invoiceNumber.trim();
+        if (num.startsWith(prefix)) {
+          const rest = num.slice(prefix.length);
+          if (/^\d+$/.test(rest)) {
+            const val = parseInt(rest, 10);
+            if (val > maxSeq) {
+              maxSeq = val;
+              padWidth = Math.max(padWidth, rest.length);
+            }
           }
         }
       }
-      candidate = `${seriesPrefix}${String(maxVal + 1).padStart(padWidth, '0')}`;
+      const nextSeq = Math.max(c.nextInvoiceNumber || 1, maxSeq + 1);
+      candidate = `${prefix}${String(nextSeq).padStart(padWidth, '0')}`;
     } else {
-      candidate = previewNextInvoiceNumber(c);
+      const latestMatch = latestNum.match(/^(.*?)(\d+)$/);
+      if (latestMatch) {
+        const seriesPrefix = latestMatch[1];
+        const latestDigits = latestMatch[2];
+        let maxVal = parseInt(latestDigits, 10);
+        let padWidth = latestDigits.length;
+
+        for (const inv of standardInvoices) {
+          const m = inv.invoiceNumber.trim().match(/^(.*?)(\d+)$/);
+          if (m && m[1] === seriesPrefix && m[2].length === latestDigits.length) {
+            const val = parseInt(m[2], 10);
+            if (val > maxVal) {
+              maxVal = val;
+              padWidth = Math.max(padWidth, m[2].length);
+            }
+          }
+        }
+        candidate = `${seriesPrefix}${String(maxVal + 1).padStart(padWidth, '0')}`;
+      } else {
+        candidate = previewNextInvoiceNumber(c);
+      }
     }
   } else {
     candidate = previewNextInvoiceNumber(c);
@@ -445,7 +518,7 @@ export function extractNextCompanyCounter(
   c: Pick<Company, 'invoicePrefix' | 'nextInvoiceNumber'>,
   issuedInvoiceNumber: string,
 ): number {
-  const currentNext = c.nextInvoiceNumber || 1;
+  const currentNext = Math.max(1, Math.floor(c.nextInvoiceNumber || 1));
   const prefix = (c.invoicePrefix || '').trim();
   const num = (issuedInvoiceNumber || '').trim();
   if (prefix && num.startsWith(prefix)) {
@@ -453,11 +526,11 @@ export function extractNextCompanyCounter(
     if (/^\d+$/.test(rest)) {
       const parsed = parseInt(rest, 10);
       if (Number.isFinite(parsed) && parsed >= 0) {
-        return Math.max(currentNext + 1, parsed + 1);
+        return Math.min(9999999, Math.max(currentNext + 1, parsed + 1));
       }
     }
   }
-  return currentNext + 1;
+  return Math.min(9999999, currentNext + 1);
 }
 
 /**

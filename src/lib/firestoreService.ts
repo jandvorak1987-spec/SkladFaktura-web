@@ -42,6 +42,7 @@ import {
   formatCompanyAddress,
   hasAdminRights,
   nowSyncLabel,
+  packInvoiceNoteWithIntro,
   round2,
   stripAccountantTag,
   toIsoDate,
@@ -2214,7 +2215,7 @@ export async function issueInvoice(params: {
   )
     .trim()
     .slice(0, 600);
-  const introText = (payload.introText || '').trim().slice(0, 500);
+  const packedNote = packInvoiceNoteWithIntro(payload.note, payload.introText);
 
   const shouldMoveStock = Boolean(payload.deductFromStock) && docType !== 'QUOTE' && docType !== 'PROFORMA';
 
@@ -2263,8 +2264,7 @@ export async function issueInvoice(params: {
     paidAmount: paidImmediately ? totals.totalWithVat : 0,
     paidDate: paidImmediately ? payload.issueDate.slice(0, 20) : '',
     matchedTransactionId: '',
-    introText,
-    note: payload.note.trim().slice(0, 500),
+    note: packedNote,
     deductedFromStock: shouldMoveStock,
     exportedToPohoda: false,
     invoiceTemplate: payload.invoiceTemplate || company.invoiceTemplate || 'CLASSIC',
@@ -2276,7 +2276,7 @@ export async function issueInvoice(params: {
   // Increment company nextInvoiceNumber atomically only for standard tax invoices
   if (docType === 'INVOICE') {
     batch.update(doc(root, 'companies', company.id), {
-      nextInvoiceNumber: Math.max(1, Math.floor(extractNextCompanyCounter(company, invNum))),
+      nextInvoiceNumber: Math.min(9999999, Math.max(1, Math.floor(extractNextCompanyCounter(company, invNum)))),
       updatedAt: serverTimestamp(),
     });
   }
@@ -2477,7 +2477,10 @@ export async function editInvoice(params: {
   )
     .trim()
     .slice(0, 600);
-  const introText = (payload.introText ?? originalInvoice.introText ?? '').trim().slice(0, 500);
+  const packedNote = packInvoiceNoteWithIntro(
+    payload.note,
+    payload.introText ?? originalInvoice.introText ?? ''
+  );
 
   const editableFields = {
     invoiceNumber: invNum,
@@ -2506,8 +2509,7 @@ export async function editInvoice(params: {
     totalWithoutVat: recomputedTotals.totalWithoutVat,
     totalVat: recomputedTotals.totalVat,
     totalWithVat: recomputedTotals.totalWithVat,
-    introText,
-    note: payload.note.trim().slice(0, 500),
+    note: packedNote,
     deductedFromStock: Boolean(payload.deductFromStock),
     invoiceTemplate: payload.invoiceTemplate || company.invoiceTemplate || 'CLASSIC',
     items: cleanItems,
@@ -2540,7 +2542,7 @@ export async function editInvoice(params: {
   const newRef = doc(collection(root, 'invoices'));
   const replaceBatch = writeBatch(db);
   replaceBatch.delete(oldRef);
-  const { id: _ignoredId, ...originalFields } = originalInvoice as Invoice & Record<string, unknown>;
+  const { id: _ignoredId, introText: _ignoredIntro, ...originalFields } = originalInvoice as Invoice & Record<string, unknown>;
   replaceBatch.set(newRef, {
     ...originalFields,
     workspaceId: workspace.id,

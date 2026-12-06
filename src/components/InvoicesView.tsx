@@ -17,6 +17,8 @@ import {
   Copy,
   Download,
   Edit3,
+  Eye,
+  EyeOff,
   FileCode2,
   FileMinus2,
   FilePlus2,
@@ -34,6 +36,7 @@ import {
   Trash2,
   TrendingUp,
   UserPlus,
+  X,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { QtyInput, parseQtyNumber } from './QtyInput';
@@ -65,6 +68,7 @@ import {
   daysUntilDue,
   downloadTextFile,
   findDuplicateInvoiceNumber,
+  formatCompanyAddress,
   formatCzk,
   formatDateCz,
   formatQty,
@@ -812,6 +816,7 @@ export function InvoicesView({
   // Create form state
   const [documentType, setDocumentType] = useState<InvoiceDocumentType>('INVOICE');
   const [invoiceNumber, setInvoiceNumber] = useState('');
+  const [invoiceNumberManuallyEdited, setInvoiceNumberManuallyEdited] = useState(false);
   const [variableSymbol, setVariableSymbol] = useState('');
   const [issueDate, setIssueDate] = useState(toIsoDate());
   const [taxDate, setTaxDate] = useState(toIsoDate());
@@ -856,6 +861,8 @@ export function InvoicesView({
   const [bulkBusy, setBulkBusy] = useState(false);
   const [bulkZipBusy, setBulkZipBusy] = useState(false);
   const [fixingVatRounding, setFixingVatRounding] = useState(false);
+  const [showLiveDraftPreview, setShowLiveDraftPreview] = useState(true);
+  const [draftPreviewModalOpen, setDraftPreviewModalOpen] = useState(false);
   const [emailModalState, setEmailModalState] = useState<{
     invoice: Invoice;
     isReminder: boolean;
@@ -989,6 +996,7 @@ export function InvoicesView({
     if (mode === 'CREATE') {
       const num = suggestNumberForType(nextType, relatedInvoiceNumber || undefined);
       setInvoiceNumber(num);
+      setInvoiceNumberManuallyEdited(false);
       setVariableSymbol(num.replace(/\D/g, ''));
       setDeductFromStock(
         nextType === 'INVOICE' || nextType === 'CREDIT_NOTE' || nextType === 'SIMPLIFIED'
@@ -1015,6 +1023,7 @@ export function InvoicesView({
     const nextNum = suggestNumberForType(initialType);
     setDocumentType(initialType);
     setInvoiceNumber(nextNum);
+    setInvoiceNumberManuallyEdited(false);
     setVariableSymbol(nextNum.replace(/\D/g, ''));
     setIssueDate(today);
     setTaxDate(today);
@@ -1088,6 +1097,7 @@ export function InvoicesView({
   ) => {
     setDocumentType(overrides.docType);
     setInvoiceNumber(overrides.invNum);
+    setInvoiceNumberManuallyEdited(false);
     setVariableSymbol(overrides.invNum.replace(/\D/g, ''));
     setIssueDate(overrides.issue);
     setTaxDate(overrides.issue);
@@ -1244,6 +1254,7 @@ export function InvoicesView({
 
     setDocumentType(docType);
     setInvoiceNumber(nextNum);
+    setInvoiceNumberManuallyEdited(false);
     setVariableSymbol(nextNum.replace(/\D/g, ''));
     setIssueDate(issue);
     setTaxDate(issue);
@@ -1365,6 +1376,13 @@ export function InvoicesView({
       setMode('LIST');
     }
   }, [listResetTrigger]);
+
+  useEffect(() => {
+    if (mode === 'CREATE' && documentType === 'INVOICE' && !invoiceNumberManuallyEdited) {
+      setInvoiceNumber(nextSequentialInvoiceNumber);
+      setVariableSymbol(nextSequentialInvoiceNumber.replace(/\D/g, ''));
+    }
+  }, [mode, documentType, nextSequentialInvoiceNumber, invoiceNumberManuallyEdited]);
 
   const filteredInvoices = useMemo(() => {
     const q = deferredSearch.trim().toLowerCase();
@@ -1563,6 +1581,125 @@ export function InvoicesView({
       inventoryLookups.byName
     );
   }, [items, currency, exchangeRate, documentType, inventoryLookups]);
+
+  const draftPreviewInvoice = useMemo<Invoice>(() => {
+    const fxVal = currency === 'CZK' ? 1 : Number(exchangeRate.replace(',', '.')) || 1;
+    const isSimplifiedDraft = documentType === 'SIMPLIFIED';
+    const previewItems: InvoiceLineItem[] = items.filter(
+      (i) => i.name.trim().length > 0 || i.unitPrice > 0
+    );
+    const resolvedLegal = reverseCharge
+      ? toggleLegalClause(legalNotice, REVERSE_CHARGE_LEGAL_TEXT, true)
+      : legalNotice.trim();
+    const resolvedStatus: InvoiceStatus =
+      mode === 'EDIT' && editingInvoice
+        ? editingInvoice.status
+        : markPaidImmediately
+          ? 'PAID'
+          : 'ISSUED';
+
+    return {
+      id: editingInvoice?.id || 'draft-preview',
+      workspaceId: workspace?.id || '',
+      memberEmails: workspace?.memberEmails || [],
+      companyId: activeCompany?.id || '',
+      companyName: activeCompany?.name || 'Dodavatel',
+      companyIco: activeCompany?.ico || '',
+      companyDic: activeCompany?.dic || '',
+      companyAddress: activeCompany ? formatCompanyAddress(activeCompany) : '',
+      companyBankAccount: activeCompany?.bankAccount || '',
+      companyIban:
+        activeCompany?.iban?.trim() ||
+        (activeCompany?.bankAccount ? czechAccountToIban(activeCompany.bankAccount) || '' : ''),
+      invoiceNumber: invoiceNumber.trim() || nextSequentialInvoiceNumber,
+      variableSymbol: variableSymbol.trim() || invoiceNumber.replace(/\D/g, ''),
+      documentType,
+      reverseCharge,
+      relatedInvoiceNumber: relatedInvoiceNumber.trim(),
+      recurringInterval,
+      clientEmail: clientEmail.trim(),
+      issueDate,
+      taxDate,
+      dueDate,
+      paymentMethod,
+      status: resolvedStatus,
+      clientId: matchedExistingClient?.id || clientId,
+      clientName:
+        clientName.trim() ||
+        (isSimplifiedDraft ? 'Konečný zákazník (Prodejka)' : 'Název odběratele'),
+      clientIco: clientIco.trim(),
+      clientDic: clientDic.trim(),
+      clientStreet: clientStreet.trim(),
+      clientCity: clientCity.trim(),
+      clientZip: clientZip.trim(),
+      currency,
+      exchangeRate: fxVal,
+      legalNotice: resolvedLegal,
+      totalWithoutVat: draftTotals.totalWithoutVat,
+      totalVat: draftTotals.totalVat,
+      totalWithVat: draftTotals.totalWithVat,
+      paidAmount: resolvedStatus === 'PAID' ? draftTotals.totalWithVat : 0,
+      paidDate: resolvedStatus === 'PAID' ? issueDate : '',
+      matchedTransactionId: editingInvoice?.matchedTransactionId || '',
+      introText: introText.trim(),
+      note: note.trim(),
+      deductedFromStock: deductFromStock,
+      exportedToPohoda: false,
+      invoiceTemplate,
+      items:
+        previewItems.length > 0
+          ? previewItems
+          : [
+              {
+                inventoryItemId: '',
+                warehouseId: '',
+                sku: '',
+                name: 'Zatím bez položek — vyplňte řádek výše',
+                quantity: 1,
+                unit: 'ks',
+                unitPrice: 0,
+                vatRate: effectiveDraftVatPayer ? 21 : 0,
+                discountPercent: 0,
+              },
+            ],
+    };
+  }, [
+    workspace,
+    activeCompany,
+    editingInvoice,
+    mode,
+    invoiceNumber,
+    nextSequentialInvoiceNumber,
+    variableSymbol,
+    documentType,
+    reverseCharge,
+    relatedInvoiceNumber,
+    recurringInterval,
+    clientEmail,
+    issueDate,
+    taxDate,
+    dueDate,
+    paymentMethod,
+    markPaidImmediately,
+    matchedExistingClient,
+    clientId,
+    clientName,
+    clientIco,
+    clientDic,
+    clientStreet,
+    clientCity,
+    clientZip,
+    currency,
+    exchangeRate,
+    legalNotice,
+    draftTotals,
+    introText,
+    note,
+    deductFromStock,
+    invoiceTemplate,
+    items,
+    effectiveDraftVatPayer,
+  ]);
 
   const handleSelectClient = (id: string) => {
     setClientId(id);
@@ -2391,19 +2528,29 @@ export function InvoicesView({
             </div>
           </div>
 
-          <button
-            type="submit"
-            disabled={saving}
-            style={{ backgroundColor: palette.primary }}
-            className="inline-flex items-center justify-center gap-2 px-5 py-2.5 text-sm font-medium text-white rounded-lg hover:opacity-95 disabled:opacity-60"
-          >
-            {saving ? <Loader2 className="w-4 h-4 animate-spin" /> : <FilePlus2 className="w-4 h-4" />}
-            {isEditing ? 'Uložit změny' : `Vystavit (${getDocumentTypeShortLabel(documentType)})`} ·{' '}
-            {formatCzk(
-              (documentType === 'CREDIT_NOTE' ? -1 : 1) * draftTotals.totalWithVat,
-              currency
-            )}
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setDraftPreviewModalOpen(true)}
+              className="inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg whitespace-nowrap"
+            >
+              <Eye className="w-4 h-4" />
+              Náhled faktury
+            </button>
+            <button
+              type="submit"
+              disabled={saving}
+              style={{ backgroundColor: palette.primary }}
+              className="inline-flex items-center justify-center gap-2 px-5 py-2.5 text-sm font-medium text-white rounded-lg hover:opacity-95 disabled:opacity-60 whitespace-nowrap"
+            >
+              {saving ? <Loader2 className="w-4 h-4 animate-spin" /> : <FilePlus2 className="w-4 h-4" />}
+              {isEditing ? 'Uložit změny' : `Vystavit (${getDocumentTypeShortLabel(documentType)})`} ·{' '}
+              {formatCzk(
+                (documentType === 'CREDIT_NOTE' ? -1 : 1) * draftTotals.totalWithVat,
+                currency
+              )}
+            </button>
+          </div>
         </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
@@ -2460,6 +2607,7 @@ export function InvoicesView({
                   value={invoiceNumber}
                   onChange={(e) => {
                     setInvoiceNumber(e.target.value);
+                    setInvoiceNumberManuallyEdited(true);
                     setVariableSymbol(e.target.value.replace(/\D/g, ''));
                   }}
                   className={`w-full px-3 py-2 text-sm font-mono border rounded-lg ${
@@ -3268,6 +3416,133 @@ export function InvoicesView({
             </div>
           </div>
         </div>
+
+        {/* Live A4 Invoice Preview */}
+        <div className="space-y-3">
+          <div className="bg-white border border-slate-200 rounded-xl px-5 py-3.5 flex flex-col md:flex-row md:items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5">
+              <Eye className="w-4 h-4 text-slate-600 shrink-0" />
+              <div>
+                <h2 className="text-sm font-semibold text-slate-900">
+                  Živý náhled faktury (A4)
+                </h2>
+                <p className="text-xs text-slate-500">
+                  Aktualizuje se automaticky podle údajů vyplněných výše
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="inline-flex items-center bg-slate-100 p-0.5 rounded-lg border border-slate-200">
+                {INVOICE_TEMPLATES.map((t) => (
+                  <button
+                    key={t.id}
+                    type="button"
+                    onClick={() => setInvoiceTemplate(t.id)}
+                    className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                      invoiceTemplate === t.id
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    {t.labelCz}
+                  </button>
+                ))}
+              </div>
+              <button
+                type="button"
+                onClick={() => setDraftPreviewModalOpen(true)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg whitespace-nowrap"
+              >
+                <Eye className="w-3.5 h-3.5" />
+                Otevřít v okně
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowLiveDraftPreview((v) => !v)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg whitespace-nowrap"
+              >
+                {showLiveDraftPreview ? (
+                  <>
+                    <EyeOff className="w-3.5 h-3.5" />
+                    Skrýt náhled
+                  </>
+                ) : (
+                  <>
+                    <Eye className="w-3.5 h-3.5" />
+                    Zobrazit náhled
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+
+          {showLiveDraftPreview && (
+            <div className="max-w-4xl mx-auto">
+              <InvoiceDocumentPreview
+                invoice={draftPreviewInvoice}
+                company={activeCompany}
+                palette={palette}
+                vatPayer={Boolean(activeCompany?.vatPayer)}
+              />
+            </div>
+          )}
+        </div>
+
+        {/* Full-size Preview Modal */}
+        {draftPreviewModalOpen && (
+          <div
+            className="fixed inset-0 z-50 bg-slate-900/60 overflow-y-auto p-4 sm:p-6"
+            onClick={() => setDraftPreviewModalOpen(false)}
+          >
+            <div
+              className="max-w-4xl mx-auto space-y-4 my-2"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="sticky top-0 z-10 bg-white border border-slate-200 rounded-xl px-4 py-3 shadow-sm flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-2">
+                  <Eye className="w-4 h-4 text-slate-600" />
+                  <span className="text-sm font-semibold text-slate-900">
+                    Náhled dokladu {draftPreviewInvoice.invoiceNumber}
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="inline-flex items-center bg-slate-100 p-0.5 rounded-lg border border-slate-200">
+                    {INVOICE_TEMPLATES.map((t) => (
+                      <button
+                        key={t.id}
+                        type="button"
+                        onClick={() => setInvoiceTemplate(t.id)}
+                        className={`px-2 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                          invoiceTemplate === t.id
+                            ? 'bg-white text-slate-900 shadow-xs'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        {t.labelCz}
+                      </button>
+                    ))}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setDraftPreviewModalOpen(false)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                    Zavřít
+                  </button>
+                </div>
+              </div>
+
+              <InvoiceDocumentPreview
+                invoice={draftPreviewInvoice}
+                company={activeCompany}
+                palette={palette}
+                vatPayer={Boolean(activeCompany?.vatPayer)}
+              />
+            </div>
+          </div>
+        )}
       </form>
     );
   }

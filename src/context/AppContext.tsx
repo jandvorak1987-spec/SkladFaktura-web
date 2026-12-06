@@ -29,6 +29,7 @@ import {
 import { ensureSharedWorkspace } from '../lib/firestoreService';
 import { loadLocalExpenses } from '../lib/expenseService';
 import {
+  extractInvoiceIntroAndNote,
   hasAdminRights,
   isAccountantMember,
   isInvoiceOverdue,
@@ -330,9 +331,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
             const raw = d.data() as Omit<Invoice, 'id' | 'items'> & {
               items?: Array<Record<string, unknown>>;
             };
+            const unpacked = extractInvoiceIntroAndNote(raw.note, raw.introText);
             return {
               id: d.id,
               ...raw,
+              introText: unpacked.introText,
+              note: unpacked.note,
               items: (raw.items || []).map(normalizeInvoiceLineItem),
             } as Invoice;
           })

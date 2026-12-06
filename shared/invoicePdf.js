@@ -583,9 +583,19 @@ export async function generateInvoicePdfBytes(invoice, company, paletteOverride,
     y += boxH + 12;
   }
 
-  const introText = String(invoice.introText || '').trim();
-  if (introText) {
-    const introLines = wrapText(introText, regular, 9, W);
+  const rawNoteStr = String(invoice.note || '');
+  let unpackedIntro = String(invoice.introText || '').trim();
+  let unpackedNote = rawNoteStr.trim();
+  if (rawNoteStr.startsWith('[[INTRO]]')) {
+    const closeIdx = rawNoteStr.indexOf('[[/INTRO]]', 9);
+    if (closeIdx > 9) {
+      if (!unpackedIntro) unpackedIntro = rawNoteStr.slice(9, closeIdx).trim();
+      unpackedNote = rawNoteStr.slice(closeIdx + 10).replace(/^\r?\n/, '').trim();
+    }
+  }
+
+  if (unpackedIntro) {
+    const introLines = wrapText(unpackedIntro, regular, 9, W);
     const introH = introLines.length * 12;
     need(introH + 24);
     for (const line of introLines) {
@@ -683,7 +693,7 @@ export async function generateInvoicePdfBytes(invoice, company, paletteOverride,
         `Celkem: ${formatMoney(amountSign * round2(totalWithVat * fxRate), 'CZK')}`,
       ]
     : [];
-  const noteText = String(invoice.note || '').trim();
+  const noteText = unpackedNote;
   const noteLines = noteText ? wrapText(noteText, regular, 8, leftW) : [];
   const noteH = noteLines.length ? 16 + noteLines.length * 11 : 0;
   const fxH = fxLines.length ? 8 + fxLines.length * 11 : 0;
