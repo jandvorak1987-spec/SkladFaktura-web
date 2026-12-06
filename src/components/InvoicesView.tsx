@@ -18,6 +18,7 @@ import {
   CheckCircle2,
   ClipboardList,
   Copy,
+  DollarSign,
   Download,
   Edit3,
   Eye,
@@ -38,6 +39,7 @@ import {
   ShieldCheck,
   Trash2,
   TrendingUp,
+  Undo2,
   UserPlus,
   X,
 } from 'lucide-react';
@@ -55,6 +57,7 @@ import {
   editInvoice,
   issueInvoice,
   markInvoicePaid,
+  markInvoiceUnpaid,
   saveClient,
   updateInvoiceTemplate,
   type BulkInvoicePatch,
@@ -2034,9 +2037,39 @@ export function InvoicesView({
     setMarkingPaidId(inv.id);
     try {
       await markInvoicePaid(workspace.id, inv);
+      if (editingInvoice && editingInvoice.id === inv.id) {
+        setEditingInvoice({
+          ...editingInvoice,
+          status: 'PAID',
+          paidAmount: inv.totalWithVat,
+          paidDate: toIsoDate(),
+        });
+      }
       notify(`Faktura ${inv.invoiceNumber} označena jako uhrazená.`);
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Akce se nezdařila.', 'error');
+    } finally {
+      setMarkingPaidId(null);
+    }
+  };
+
+  const handleMarkUnpaid = async (inv: Invoice) => {
+    if (!workspace || markingPaidId) return;
+    setMarkingPaidId(inv.id);
+    try {
+      await markInvoiceUnpaid(workspace.id, inv);
+      if (editingInvoice && editingInvoice.id === inv.id) {
+        setEditingInvoice({
+          ...editingInvoice,
+          status: 'ISSUED',
+          paidAmount: 0,
+          paidDate: '',
+          matchedTransactionId: '',
+        });
+      }
+      notify(`Úhrada faktury ${inv.invoiceNumber} byla zrušena (stav: Neuhrazeno).`, 'info');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Zrušení úhrady se nezdařilo.', 'error');
     } finally {
       setMarkingPaidId(null);
     }
@@ -2868,6 +2901,69 @@ export function InvoicesView({
                   </label>
                 )}
               </div>
+
+              {isEditing &&
+                editingInvoice &&
+                editingInvoice.status !== 'CANCELLED' &&
+                documentType !== 'QUOTE' && (
+                  <div
+                    className={`col-span-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs ${
+                      editingInvoice.status === 'PAID'
+                        ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                        : 'bg-slate-50 border-slate-200 text-slate-700'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2">
+                      {editingInvoice.status === 'PAID' ? (
+                        <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                      ) : (
+                        <DollarSign className="w-4 h-4 text-slate-400 shrink-0" />
+                      )}
+                      <span>
+                        Stav úhrady:{' '}
+                        <strong>
+                          {editingInvoice.status === 'PAID'
+                            ? documentType === 'CREDIT_NOTE'
+                              ? 'Vypořádáno'
+                              : 'Uhrazeno'
+                            : 'Neuhrazeno'}
+                        </strong>
+                        {editingInvoice.status === 'PAID' && editingInvoice.paidDate
+                          ? ` (${formatDateCz(editingInvoice.paidDate)})`
+                          : ''}
+                      </span>
+                    </div>
+                    {editingInvoice.status === 'PAID' ? (
+                      <button
+                        type="button"
+                        disabled={markingPaidId === editingInvoice.id}
+                        onClick={() => handleMarkUnpaid(editingInvoice)}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium text-amber-800 bg-white border border-amber-300 hover:bg-amber-50 rounded-md disabled:opacity-60"
+                      >
+                        {markingPaidId === editingInvoice.id ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Undo2 className="w-3.5 h-3.5" />
+                        )}
+                        Zrušit úhradu
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={markingPaidId === editingInvoice.id}
+                        onClick={() => handleMarkPaid(editingInvoice)}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium text-emerald-800 bg-white border border-emerald-300 hover:bg-emerald-50 rounded-md disabled:opacity-60"
+                      >
+                        {markingPaidId === editingInvoice.id ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                        )}
+                        Označit jako uhrazeno
+                      </button>
+                    )}
+                  </div>
+                )}
             </div>
           </div>
 
@@ -4013,14 +4109,18 @@ export function InvoicesView({
                                     ? 'Označit dobropis jako vypořádaný'
                                     : 'Označit fakturu jako uhrazenou'
                                 }
-                                className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium text-emerald-700 bg-emerald-50 border border-emerald-200 hover:bg-emerald-100 rounded-md disabled:opacity-60"
+                                aria-label={
+                                  isRowCredit
+                                    ? `Označit dobropis ${inv.invoiceNumber} jako vypořádaný`
+                                    : `Označit fakturu ${inv.invoiceNumber} jako uhrazenou`
+                                }
+                                className="inline-flex items-center justify-center w-7 h-7 rounded-full bg-emerald-50 border border-emerald-300 text-emerald-600 hover:bg-emerald-600 hover:text-white hover:border-emerald-600 transition-colors disabled:opacity-60"
                               >
                                 {markingPaidId === inv.id ? (
                                   <Loader2 className="w-3.5 h-3.5 animate-spin" />
                                 ) : (
-                                  <CheckCircle2 className="w-3.5 h-3.5" />
+                                  <DollarSign className="w-3.5 h-3.5 stroke-[2.5]" />
                                 )}
-                                {isRowCredit ? 'Vypořádáno' : 'Uhrazeno'}
                               </button>
                             )}
                           <button

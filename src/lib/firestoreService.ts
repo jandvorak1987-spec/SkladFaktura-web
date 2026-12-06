@@ -2600,6 +2600,21 @@ export async function markInvoicePaid(workspaceId: string, invoice: Invoice): Pr
   }
 }
 
+export async function markInvoiceUnpaid(workspaceId: string, invoice: Invoice): Promise<void> {
+  const path = `workspaces/${workspaceId}/invoices/${invoice.id}`;
+  try {
+    await updateDoc(doc(wsRoot(workspaceId), 'invoices', invoice.id), {
+      status: 'ISSUED',
+      paidAmount: 0,
+      paidDate: '',
+      matchedTransactionId: '',
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
 export async function cancelInvoice(workspaceId: string, invoice: Invoice): Promise<void> {
   const path = `workspaces/${workspaceId}/invoices/${invoice.id}`;
   try {
