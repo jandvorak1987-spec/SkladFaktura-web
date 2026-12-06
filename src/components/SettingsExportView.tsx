@@ -28,11 +28,13 @@ import {
   setColleagueRole,
 } from '../lib/firestoreService';
 import {
+  computeNextSequentialInvoiceNumber,
   czechAccountToIban,
   downloadTextFile,
   generatePohodaDataPackXml,
   getCompanyPalette,
   isAccountantMember,
+  previewNextInvoiceNumber,
   stripAccountantTag,
   toIsoDate,
 } from '../lib/format';
@@ -134,7 +136,7 @@ export function SettingsExportView() {
   const palette = getCompanyPalette(draftCompany?.accentIndex ?? activeCompany?.accentIndex);
 
   const companyInvoices = useMemo(
-    () => invoices.filter((i) => !activeCompany || i.companyId === activeCompany.id),
+    () => (activeCompany ? invoices.filter((i) => i.companyId === activeCompany.id) : []),
     [invoices, activeCompany]
   );
 
@@ -698,7 +700,7 @@ export function SettingsExportView() {
 
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">
-                    Prefix číselné řady
+                    Prefix číselné řady (samostatný pro tuto firmu)
                   </label>
                   <input
                     type="text"
@@ -727,6 +729,15 @@ export function SettingsExportView() {
                     }
                     className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg disabled:bg-slate-50 tabular-nums"
                   />
+                </div>
+                <div className="sm:col-span-2 rounded-lg bg-slate-50 border border-slate-200 px-3 py-2 text-xs text-slate-600 flex flex-wrap items-center justify-between gap-2">
+                  <span>
+                    Každá firma má vlastní oddělenou číselnou řadu. Další automaticky nabídnuté číslo faktury pro{' '}
+                    <strong className="text-slate-800">{draftCompany.name || 'tuto firmu'}</strong>:
+                  </span>
+                  <span className="font-mono font-semibold text-slate-900">
+                    {computeNextSequentialInvoiceNumber(draftCompany, companyInvoices)}
+                  </span>
                 </div>
 
                 <div className="sm:col-span-2">
@@ -1494,6 +1505,30 @@ export function SettingsExportView() {
                     setNewCompDraft({ ...newCompDraft, invoicePrefix: e.target.value })
                   }
                   className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg"
+                />
+                <p className="text-[11px] text-slate-500 mt-1">
+                  První faktura:{' '}
+                  <span className="font-mono text-slate-700">
+                    {previewNextInvoiceNumber(newCompDraft)}
+                  </span>
+                </p>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Počáteční číslo řady
+                </label>
+                <input
+                  type="number"
+                  min="1"
+                  value={newCompDraft.nextInvoiceNumber}
+                  onChange={(e) =>
+                    setNewCompDraft({
+                      ...newCompDraft,
+                      nextInvoiceNumber: Math.max(1, Number(e.target.value) || 1),
+                    })
+                  }
+                  className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg tabular-nums"
                 />
               </div>
 

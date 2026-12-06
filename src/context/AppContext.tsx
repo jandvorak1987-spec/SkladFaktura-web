@@ -29,6 +29,7 @@ import {
 import { ensureSharedWorkspace } from '../lib/firestoreService';
 import { loadLocalExpenses } from '../lib/expenseService';
 import {
+  compareInvoicesByNumber,
   extractInvoiceIntroAndNote,
   hasAdminRights,
   isAccountantMember,
@@ -340,10 +341,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
               items: (raw.items || []).map(normalizeInvoiceLineItem),
             } as Invoice;
           })
-          .sort((a, b) => {
-            if (b.issueDate !== a.issueDate) return b.issueDate.localeCompare(a.issueDate);
-            return b.invoiceNumber.localeCompare(a.invoiceNumber);
-          });
+          .sort((a, b) => compareInvoicesByNumber(a, b, 'desc'));
         setInvoices(list);
       },
       (err) => captureSnapshotError(err, OperationType.LIST, `workspaces/${workspaceId}/invoices`)

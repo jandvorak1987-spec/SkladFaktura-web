@@ -418,22 +418,68 @@ export function packInvoiceNoteWithIntro(
 }
 
 /**
- * Computes the strictly next sequential invoice number for a company, continuing directly
- * from where the latest issued invoice of that company ended (matching its series and padding),
- * and guaranteeing zero collision with any existing invoice number.
+ * Natural numeric comparator for Czech invoice numbers (e.g. "20260167", "B20260010", "2026-9").
+ * Returns negative when a < b, positive when a > b, 0 when equal.
+ */
+export function compareInvoiceNumbers(a: string, b: string): number {
+  const sa = (a || '').trim();
+  const sb = (b || '').trim();
+  if (sa === sb) return 0;
+  const cmp = sa.localeCompare(sb, 'cs', { numeric: true, sensitivity: 'base' });
+  if (cmp !== 0) return cmp;
+  return sa.localeCompare(sb, 'cs');
+}
+
+/**
+ * Sorts invoices by their invoice number, keeping standard tax invoices cleanly grouped
+ * in numeric order ahead of auxiliary documents (proformas, quotes, credit notes, receipts).
+ */
+export function compareInvoicesByNumber(
+  a: Pick<Invoice, 'invoiceNumber' | 'documentType' | 'issueDate' | 'createdAt'>,
+  b: Pick<Invoice, 'invoiceNumber' | 'documentType' | 'issueDate' | 'createdAt'>,
+  direction: 'desc' | 'asc' = 'desc',
+): number {
+  const aStandard = !a.documentType || a.documentType === 'INVOICE';
+  const bStandard = !b.documentType || b.documentType === 'INVOICE';
+  if (aStandard !== bStandard) {
+    return aStandard ? -1 : 1;
+  }
+  const numCmp = compareInvoiceNumbers(a.invoiceNumber || '', b.invoiceNumber || '');
+  if (numCmp !== 0) {
+    return direction === 'desc' ? -numCmp : numCmp;
+  }
+  const dateCmp = (a.issueDate || '').localeCompare(b.issueDate || '');
+  if (dateCmp !== 0) {
+    return direction === 'desc' ? -dateCmp : dateCmp;
+  }
+  const createdCmp = timestampToMs(a.createdAt) - timestampToMs(b.createdAt);
+  return direction === 'desc' ? -createdCmp : createdCmp;
+}
+
+/**
+ * Computes the strictly next sequential invoice number for a single company, continuing directly
+ * from where that specific company's numbering series ended (each company has its own series),
+ * and guaranteeing zero collision with any existing invoice number of that company.
  */
 export function computeNextSequentialInvoiceNumber(
-  c: Pick<Company, 'invoicePrefix' | 'nextInvoiceNumber'>,
-  companyInvoices: Pick<Invoice, 'invoiceNumber' | 'documentType' | 'issueDate' | 'createdAt'>[],
+  c: Pick<Company, 'invoicePrefix' | 'nextInvoiceNumber'> & { id?: string },
+  companyInvoices: (Pick<Invoice, 'invoiceNumber' | 'documentType' | 'issueDate' | 'createdAt'> & {
+    companyId?: string;
+  })[],
 ): string {
+  // Guard: strictly isolate invoices belonging to this company
+  const scopedInvoices = c.id
+    ? companyInvoices.filter((inv) => !inv.companyId || inv.companyId === c.id)
+    : companyInvoices;
+
   const prefix = (c.invoicePrefix || '').trim();
   const usedSet = new Set(
-    companyInvoices
+    scopedInvoices
       .map((inv) => (inv.invoiceNumber || '').trim().toLowerCase())
       .filter(Boolean),
   );
 
-  const standardInvoices = companyInvoices.filter(
+  const standardInvoices = scopedInvoices.filter(
     (inv) =>
       (!inv.documentType || inv.documentType === 'INVOICE') &&
       (inv.invoiceNumber || '').trim().length > 0,
@@ -442,13 +488,13 @@ export function computeNextSequentialInvoiceNumber(
   let candidate: string;
 
   if (standardInvoices.length > 0) {
-    // 1) Identify the most recently created/issued standard invoice so we continue its exact series
+    // 1) Identify the most recently created/issued standard invoice of THIS company
     const sortedLatest = [...standardInvoices].sort((a, b) => {
       const createdCmp = timestampToMs(b.createdAt) - timestampToMs(a.createdAt);
       if (createdCmp !== 0) return createdCmp;
       const dateCmp = (b.issueDate || '').localeCompare(a.issueDate || '');
       if (dateCmp !== 0) return dateCmp;
-      return (b.invoiceNumber || '').localeCompare(a.invoiceNumber || '', undefined, { numeric: true });
+      return compareInvoiceNumbers(b.invoiceNumber || '', a.invoiceNumber || '');
     });
 
     const latestNum = sortedLatest[0].invoiceNumber.trim();
@@ -485,12 +531,18 @@ export function computeNextSequentialInvoiceNumber(
 
         for (const inv of standardInvoices) {
           const m = inv.invoiceNumber.trim().match(/^(.*?)(\d+)$/);
-          if (m && m[1] === seriesPrefix && m[2].length === latestDigits.length) {
-            const val = parseInt(m[2], 10);
-            if (val > maxVal) {
-              maxVal = val;
-              padWidth = Math.max(padWidth, m[2].length);
-            }
+          if (!m || m[1] !== seriesPrefix) continue;
+          // For prefixed series (e.g. "B2026-" or "FV-"), match any digit count;
+          // for purely numeric series (e.g. "20260167"), match same digit width or growth (+1)
+          const widthCompatible =
+            seriesPrefix.length > 0 ||
+            m[2].length === latestDigits.length ||
+            m[2].length === latestDigits.length + 1;
+          if (!widthCompatible) continue;
+          const val = parseInt(m[2], 10);
+          if (val > maxVal) {
+            maxVal = val;
+            padWidth = Math.max(padWidth, m[2].length);
           }
         }
         candidate = `${seriesPrefix}${String(maxVal + 1).padStart(padWidth, '0')}`;

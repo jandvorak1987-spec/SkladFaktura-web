@@ -6,8 +6,11 @@ const LazyQRCodeSVG = lazy(() =>
 import {
   AlertTriangle,
   Archive,
+  ArrowDown,
   ArrowLeft,
   ArrowRightLeft,
+  ArrowUp,
+  ArrowUpDown,
   Ban,
   BellRing,
   Building2,
@@ -62,6 +65,7 @@ import {
   addMonthsIso,
   buildCzechSpdQr,
   calculateInvoiceTotals,
+  compareInvoicesByNumber,
   computeInvoiceProfitStats,
   computeNextSequentialInvoiceNumber,
   czechAccountToIban,
@@ -107,6 +111,13 @@ interface InvoicesViewProps {
 }
 
 type StatusFilter = 'ALL' | InvoiceStatus | 'OVERDUE' | 'RECURRING' | 'NON_TAX' | 'SIMPLIFIED';
+type InvoiceSortKey =
+  | 'NUMBER_DESC'
+  | 'NUMBER_ASC'
+  | 'DATE_DESC'
+  | 'DATE_ASC'
+  | 'AMOUNT_DESC'
+  | 'AMOUNT_ASC';
 
 const SUPPORTED_CURRENCIES = ['CZK', 'EUR', 'USD', 'PLN', 'GBP', 'CHF'] as const;
 const REVERSE_CHARGE_LEGAL_TEXT =
@@ -810,6 +821,7 @@ export function InvoicesView({
   const [selectedInvoiceId, setSelectedInvoiceId] = useState<string | null>(null);
   const [deliveryNoteMode, setDeliveryNoteMode] = useState(false);
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('ALL');
+  const [sortBy, setSortBy] = useState<InvoiceSortKey>('NUMBER_DESC');
   const [search, setSearch] = useState('');
   const deferredSearch = useDeferredValue(search);
 
@@ -874,7 +886,7 @@ export function InvoicesView({
   }, [inventory, accessibleWarehouses]);
 
   const companyInvoices = useMemo(
-    () => invoices.filter((i) => !activeCompany || i.companyId === activeCompany.id),
+    () => (activeCompany ? invoices.filter((i) => i.companyId === activeCompany.id) : []),
     [invoices, activeCompany]
   );
 
@@ -1378,6 +1390,15 @@ export function InvoicesView({
   }, [listResetTrigger]);
 
   useEffect(() => {
+    setSelectedBulkIds(new Set());
+    if (mode === 'CREATE') {
+      setInvoiceNumberManuallyEdited(false);
+      setInvoiceTemplate(activeCompany?.invoiceTemplate || 'CLASSIC');
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeCompany?.id]);
+
+  useEffect(() => {
     if (mode === 'CREATE' && documentType === 'INVOICE' && !invoiceNumberManuallyEdited) {
       setInvoiceNumber(nextSequentialInvoiceNumber);
       setVariableSymbol(nextSequentialInvoiceNumber.replace(/\D/g, ''));
@@ -1386,7 +1407,7 @@ export function InvoicesView({
 
   const filteredInvoices = useMemo(() => {
     const q = deferredSearch.trim().toLowerCase();
-    return companyInvoices.filter((inv) => {
+    const filtered = companyInvoices.filter((inv) => {
       if (statusFilter === 'OVERDUE' && !isInvoiceOverdue(inv)) return false;
       if (
         statusFilter === 'RECURRING' &&
@@ -1423,7 +1444,31 @@ export function InvoicesView({
         inv.clientIco.toLowerCase().includes(q)
       );
     });
-  }, [companyInvoices, statusFilter, deferredSearch]);
+
+    return [...filtered].sort((a, b) => {
+      switch (sortBy) {
+        case 'NUMBER_ASC':
+          return compareInvoicesByNumber(a, b, 'asc');
+        case 'DATE_DESC':
+          return (
+            (b.issueDate || '').localeCompare(a.issueDate || '') ||
+            compareInvoicesByNumber(a, b, 'desc')
+          );
+        case 'DATE_ASC':
+          return (
+            (a.issueDate || '').localeCompare(b.issueDate || '') ||
+            compareInvoicesByNumber(a, b, 'asc')
+          );
+        case 'AMOUNT_DESC':
+          return b.totalWithVat - a.totalWithVat || compareInvoicesByNumber(a, b, 'desc');
+        case 'AMOUNT_ASC':
+          return a.totalWithVat - b.totalWithVat || compareInvoicesByNumber(a, b, 'asc');
+        case 'NUMBER_DESC':
+        default:
+          return compareInvoicesByNumber(a, b, 'desc');
+      }
+    });
+  }, [companyInvoices, statusFilter, deferredSearch, sortBy]);
 
   const selectedBulkInvoices = useMemo(
     () => companyInvoices.filter((inv) => selectedBulkIds.has(inv.id)),
@@ -3557,8 +3602,8 @@ export function InvoicesView({
           </p>
           <h1 className="text-2xl font-bold text-slate-900 mt-1">Faktury</h1>
           <p className="text-sm text-slate-500 mt-0.5 tabular-nums">
-            {companyInvoices.length} vystavených dokladů · Další číslo{' '}
-            <span className="font-mono text-slate-700">
+            {companyInvoices.length} vystavených dokladů · Číselná řada firmy:{' '}
+            <span className="font-mono font-medium text-slate-700">
               {activeCompany ? nextSequentialInvoiceNumber : '—'}
             </span>
           </p>
@@ -3638,15 +3683,30 @@ export function InvoicesView({
           ))}
         </div>
 
-        <div className="relative flex-1 lg:max-w-xs">
-          <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-          <input
-            type="text"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="Hledat číslo, klienta, VS, IČO…"
-            className="w-full pl-9 pr-3 py-1.5 text-sm bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-slate-400"
-          />
+        <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 lg:max-w-md w-full lg:w-auto">
+          <div className="relative flex-1 min-w-[200px]">
+            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Hledat číslo, klienta, VS, IČO…"
+              className="w-full pl-9 pr-3 py-1.5 text-sm bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-slate-400"
+            />
+          </div>
+          <select
+            value={sortBy}
+            onChange={(e) => setSortBy(e.target.value as InvoiceSortKey)}
+            aria-label="Řazení faktur"
+            className="px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-slate-400 cursor-pointer"
+          >
+            <option value="NUMBER_DESC">Číslo (nejvyšší první)</option>
+            <option value="NUMBER_ASC">Číslo (nejnižší první)</option>
+            <option value="DATE_DESC">Datum vystavení (nejnovější)</option>
+            <option value="DATE_ASC">Datum vystavení (nejstarší)</option>
+            <option value="AMOUNT_DESC">Částka (nejvyšší)</option>
+            <option value="AMOUNT_ASC">Částka (nejnižší)</option>
+          </select>
         </div>
       </div>
 
@@ -3750,10 +3810,61 @@ export function InvoicesView({
                       className="rounded border-slate-300 cursor-pointer"
                     />
                   </th>
-                  <th className="py-3 px-4">Číslo / Typ</th>
+                  <th className="py-3 px-4">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setSortBy((prev) => (prev === 'NUMBER_DESC' ? 'NUMBER_ASC' : 'NUMBER_DESC'))
+                      }
+                      className="inline-flex items-center gap-1 uppercase tracking-wider hover:text-slate-900 transition-colors cursor-pointer"
+                    >
+                      Číslo / Typ
+                      {sortBy === 'NUMBER_DESC' ? (
+                        <ArrowDown className="w-3.5 h-3.5 text-slate-900" />
+                      ) : sortBy === 'NUMBER_ASC' ? (
+                        <ArrowUp className="w-3.5 h-3.5 text-slate-900" />
+                      ) : (
+                        <ArrowUpDown className="w-3 h-3 text-slate-400" />
+                      )}
+                    </button>
+                  </th>
                   <th className="py-3 px-4">Odběratel</th>
-                  <th className="py-3 px-4">Vystaveno / Splatnost</th>
-                  <th className="py-3 px-4 text-right">Částka s DPH</th>
+                  <th className="py-3 px-4">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setSortBy((prev) => (prev === 'DATE_DESC' ? 'DATE_ASC' : 'DATE_DESC'))
+                      }
+                      className="inline-flex items-center gap-1 uppercase tracking-wider hover:text-slate-900 transition-colors cursor-pointer"
+                    >
+                      Vystaveno / Splatnost
+                      {sortBy === 'DATE_DESC' ? (
+                        <ArrowDown className="w-3.5 h-3.5 text-slate-900" />
+                      ) : sortBy === 'DATE_ASC' ? (
+                        <ArrowUp className="w-3.5 h-3.5 text-slate-900" />
+                      ) : (
+                        <ArrowUpDown className="w-3 h-3 text-slate-400" />
+                      )}
+                    </button>
+                  </th>
+                  <th className="py-3 px-4 text-right">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setSortBy((prev) => (prev === 'AMOUNT_DESC' ? 'AMOUNT_ASC' : 'AMOUNT_DESC'))
+                      }
+                      className="inline-flex items-center gap-1 uppercase tracking-wider hover:text-slate-900 transition-colors cursor-pointer ml-auto"
+                    >
+                      Částka s DPH
+                      {sortBy === 'AMOUNT_DESC' ? (
+                        <ArrowDown className="w-3.5 h-3.5 text-slate-900" />
+                      ) : sortBy === 'AMOUNT_ASC' ? (
+                        <ArrowUp className="w-3.5 h-3.5 text-slate-900" />
+                      ) : (
+                        <ArrowUpDown className="w-3 h-3 text-slate-400" />
+                      )}
+                    </button>
+                  </th>
                   <th className="py-3 px-4">Stav</th>
                   <th className="py-3 px-4 text-right">Akce</th>
                 </tr>
