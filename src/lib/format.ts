@@ -346,6 +346,144 @@ export function previewNextInvoiceNumber(c: Pick<Company, 'invoicePrefix' | 'nex
   return `${c.invoicePrefix}${String(c.nextInvoiceNumber || 1).padStart(4, '0')}`;
 }
 
+function incrementInvoiceString(value: string): string {
+  const m = value.match(/^(.*?)(\d+)$/);
+  if (!m) return `${value}-1`;
+  const prefix = m[1];
+  const digits = m[2];
+  const next = parseInt(digits, 10) + 1;
+  return `${prefix}${String(next).padStart(digits.length, '0')}`;
+}
+
+/**
+ * Computes the strictly next sequential invoice number for a company, taking into account
+ * both existing invoices of that company AND company.nextInvoiceNumber, guaranteeing no collision.
+ */
+export function computeNextSequentialInvoiceNumber(
+  c: Pick<Company, 'invoicePrefix' | 'nextInvoiceNumber'>,
+  companyInvoices: Pick<Invoice, 'invoiceNumber' | 'documentType' | 'issueDate'>[],
+): string {
+  const prefix = (c.invoicePrefix || '').trim();
+  const usedSet = new Set(
+    companyInvoices
+      .map((inv) => (inv.invoiceNumber || '').trim().toLowerCase())
+      .filter(Boolean),
+  );
+
+  const standardInvoices = companyInvoices.filter(
+    (inv) => (!inv.documentType || inv.documentType === 'INVOICE') && (inv.invoiceNumber || '').trim().length > 0,
+  );
+
+  // 1) Find existing standard invoices matching company.invoicePrefix + numeric suffix
+  let maxMatchedSeq = 0;
+  let matchedPadWidth = 4;
+  let hasPrefixMatch = false;
+
+  if (prefix) {
+    for (const inv of standardInvoices) {
+      const num = inv.invoiceNumber.trim();
+      if (num.startsWith(prefix)) {
+        const rest = num.slice(prefix.length);
+        if (/^\d+$/.test(rest)) {
+          hasPrefixMatch = true;
+          const parsed = parseInt(rest, 10);
+          if (parsed > maxMatchedSeq) {
+            maxMatchedSeq = parsed;
+            matchedPadWidth = Math.max(4, rest.length);
+          }
+        }
+      }
+    }
+  }
+
+  let candidate: string;
+  if (hasPrefixMatch) {
+    const nextSeq = Math.max(c.nextInvoiceNumber || 1, maxMatchedSeq + 1);
+    candidate = `${prefix}${String(nextSeq).padStart(matchedPadWidth, '0')}`;
+  } else if (standardInvoices.length > 0) {
+    const sorted = [...standardInvoices].sort((a, b) => {
+      const dateCmp = (b.issueDate || '').localeCompare(a.issueDate || '');
+      if (dateCmp !== 0) return dateCmp;
+      return (b.invoiceNumber || '').localeCompare(a.invoiceNumber || '', undefined, { numeric: true });
+    });
+    const latestMatch = sorted[0].invoiceNumber.trim().match(/^(.*?)(\d+)$/);
+    if (latestMatch) {
+      const seriesPrefix = latestMatch[1];
+      let maxVal = parseInt(latestMatch[2], 10);
+      let padWidth = latestMatch[2].length;
+      for (const inv of standardInvoices) {
+        const m = inv.invoiceNumber.trim().match(/^(.*?)(\d+)$/);
+        if (m && m[1] === seriesPrefix) {
+          const val = parseInt(m[2], 10);
+          if (val > maxVal) {
+            maxVal = val;
+            padWidth = Math.max(padWidth, m[2].length);
+          }
+        }
+      }
+      candidate = `${seriesPrefix}${String(maxVal + 1).padStart(padWidth, '0')}`;
+    } else {
+      candidate = previewNextInvoiceNumber(c);
+    }
+  } else {
+    candidate = previewNextInvoiceNumber(c);
+  }
+
+  let safety = 0;
+  while (usedSet.has(candidate.trim().toLowerCase()) && safety < 500) {
+    candidate = incrementInvoiceString(candidate);
+    safety += 1;
+  }
+
+  return candidate;
+}
+
+/**
+ * Computes the next company.nextInvoiceNumber counter after issuing an invoice number.
+ */
+export function extractNextCompanyCounter(
+  c: Pick<Company, 'invoicePrefix' | 'nextInvoiceNumber'>,
+  issuedInvoiceNumber: string,
+): number {
+  const currentNext = c.nextInvoiceNumber || 1;
+  const prefix = (c.invoicePrefix || '').trim();
+  const num = (issuedInvoiceNumber || '').trim();
+  if (prefix && num.startsWith(prefix)) {
+    const rest = num.slice(prefix.length);
+    if (/^\d+$/.test(rest)) {
+      const parsed = parseInt(rest, 10);
+      if (Number.isFinite(parsed) && parsed >= 0) {
+        return Math.max(currentNext + 1, parsed + 1);
+      }
+    }
+  }
+  return currentNext + 1;
+}
+
+/**
+ * Checks whether an invoice number is already used by another invoice of the same company.
+ * Prioritizes PAID conflicts so the user gets an explicit warning about already-paid numbers.
+ */
+export function findDuplicateInvoiceNumber<T extends Pick<Invoice, 'id' | 'invoiceNumber' | 'status' | 'clientName'>>(
+  invoiceNumber: string,
+  companyInvoices: T[],
+  excludeInvoiceId?: string,
+): T | null {
+  const target = (invoiceNumber || '').trim().toLowerCase();
+  if (!target) return null;
+  const matches = companyInvoices.filter(
+    (inv) =>
+      inv.id !== excludeInvoiceId &&
+      (inv.invoiceNumber || '').trim().toLowerCase() === target,
+  );
+  if (matches.length === 0) return null;
+  return (
+    matches.find((inv) => inv.status === 'PAID') ||
+    matches.find((inv) => inv.status === 'ISSUED') ||
+    matches[0]
+  );
+}
+
 export function lineTotalWithoutVat(item: InvoiceLineItem): number {
   const gross = (item.quantity || 0) * (item.unitPrice || 0);
   const disc = Math.min(100, Math.max(0, item.discountPercent || 0));

@@ -491,7 +491,7 @@ service cloud.firestore {
           'clientId', 'clientName', 'clientIco', 'clientDic', 'clientStreet', 'clientCity',
           'clientZip', 'currency', 'exchangeRate', 'legalNotice', 'sentAt',
           'totalWithoutVat', 'totalVat', 'totalWithVat', 'paidAmount', 'paidDate',
-          'matchedTransactionId', 'note', 'deductedFromStock', 'exportedToPohoda',
+          'matchedTransactionId', 'introText', 'note', 'deductedFromStock', 'exportedToPohoda',
           'invoiceTemplate', 'items', 'createdAt', 'updatedAt'
         ])
         && data.workspaceId == workspaceId
@@ -540,6 +540,7 @@ service cloud.firestore {
         && (!('legalNotice' in data) || (data.legalNotice is string && data.legalNotice.size() <= 600))
         && (!('sentAt' in data) || (data.sentAt is string && data.sentAt.size() <= 40))
         && (!('invoiceTemplate' in data) || (data.invoiceTemplate is string && data.invoiceTemplate.size() <= 40))
+        && (!('introText' in data) || (data.introText is string && data.introText.size() <= 500))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -942,7 +943,7 @@ service cloud.firestore {
                   'dueDate', 'paymentMethod', 'status', 'clientId', 'clientName', 'clientIco',
                   'clientDic', 'clientStreet', 'clientCity', 'clientZip', 'currency',
                   'exchangeRate', 'legalNotice', 'sentAt', 'totalWithoutVat', 'totalVat',
-                  'totalWithVat', 'paidAmount', 'paidDate', 'matchedTransactionId', 'note',
+                  'totalWithVat', 'paidAmount', 'paidDate', 'matchedTransactionId', 'introText', 'note',
                   'deductedFromStock', 'exportedToPohoda', 'invoiceTemplate', 'items', 'updatedAt'
                 ]))
             ))

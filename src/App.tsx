@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import {
   BarChart3,
   Bell,
@@ -21,6 +21,7 @@ import {
 import { AppProvider, useApp } from './context/AppContext';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { AuthScreen, EmailVerificationScreen } from './components/AuthScreen';
+import { syncClientsFromInvoices } from './lib/firestoreService';
 import { getCompanyPalette } from './lib/format';
 import type { DropRouteTarget } from './components/DashboardQuickDropzone';
 import type { AiInvoiceDraft, AppSection, Client } from './types';
@@ -95,6 +96,8 @@ function WorkspaceShell() {
     retryWorkspaceInit,
     companies,
     activeCompany,
+    clients,
+    invoices,
     switchCompany,
     isReadOnlyAccountant,
     totalAlertCount,
@@ -106,12 +109,24 @@ function WorkspaceShell() {
   const [section, setSection] = useState<AppSection>('dashboard');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [invoiceCreateTrigger, setInvoiceCreateTrigger] = useState(0);
+  const [invoiceListResetTrigger, setInvoiceListResetTrigger] = useState(0);
   const [prefillClient, setPrefillClient] = useState<Client | null>(null);
   const [pendingDropFiles, setPendingDropFiles] = useState<{
     files: File[];
     target: DropRouteTarget;
   } | null>(null);
   const [aiInvoiceDraft, setAiInvoiceDraft] = useState<AiInvoiceDraft | null>(null);
+  const syncedInvoiceClientsWsRef = useRef<string | null>(null);
+
+  // Automatically backfill clients from already-issued invoices into the Clients DB once per workspace load
+  useEffect(() => {
+    if (!workspace || isReadOnlyAccountant || invoices.length === 0) return;
+    if (syncedInvoiceClientsWsRef.current === workspace.id) return;
+    syncedInvoiceClientsWsRef.current = workspace.id;
+    syncClientsFromInvoices(workspace, invoices, clients).catch((err) => {
+      console.warn('Auto syncClientsFromInvoices skipped:', err);
+    });
+  }, [workspace, isReadOnlyAccountant, invoices, clients]);
 
   if (!authReady) {
     return (
@@ -197,6 +212,11 @@ function WorkspaceShell() {
 
   const navigate = (target: AppSection) => {
     if (isReadOnlyAccountant && target === 'smart-stock-in') return;
+    if (target === 'invoices') {
+      setPrefillClient(null);
+      setAiInvoiceDraft(null);
+      setInvoiceListResetTrigger((n) => n + 1);
+    }
     setSection(target);
     setMobileMenuOpen(false);
   };
@@ -414,6 +434,7 @@ function WorkspaceShell() {
             {section === 'invoices' && (
               <InvoicesView
                 initialCreateTrigger={invoiceCreateTrigger}
+                listResetTrigger={invoiceListResetTrigger}
                 prefillClient={prefillClient}
                 onClearPrefillClient={() => setPrefillClient(null)}
                 initialAiDraft={aiInvoiceDraft}

@@ -5,6 +5,7 @@ import {
   FilePlus2,
   Loader2,
   Plus,
+  RefreshCw,
   Search,
   ShieldCheck,
   Trash2,
@@ -13,7 +14,12 @@ import {
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { VatCheckPanel } from './VatCheckBadge';
-import { deleteClient, saveClient } from '../lib/firestoreService';
+import {
+  deleteClient,
+  findMissingClientsFromInvoices,
+  saveClient,
+  syncClientsFromInvoices,
+} from '../lib/firestoreService';
 import { getCompanyPalette } from '../lib/format';
 import type { Client, VatCheckResult } from '../types';
 
@@ -51,7 +57,16 @@ const EMPTY_CLIENT: ClientFormState = {
 };
 
 export function ClientsView({ onCreateInvoiceForClient }: ClientsViewProps) {
-  const { workspace, activeCompany, clients, lookupAres, checkVatDic, notify } = useApp();
+  const {
+    workspace,
+    activeCompany,
+    clients,
+    invoices,
+    isReadOnlyAccountant,
+    lookupAres,
+    checkVatDic,
+    notify,
+  } = useApp();
   const palette = getCompanyPalette(activeCompany?.accentIndex);
 
   const [search, setSearch] = useState('');
@@ -61,6 +76,29 @@ export function ClientsView({ onCreateInvoiceForClient }: ClientsViewProps) {
   const [vatBusy, setVatBusy] = useState(false);
   const [vatCheckResult, setVatCheckResult] = useState<VatCheckResult | null>(null);
   const [saving, setSaving] = useState(false);
+  const [syncingFromInvoices, setSyncingFromInvoices] = useState(false);
+
+  const missingFromInvoicesCount = useMemo(
+    () => findMissingClientsFromInvoices(invoices, clients).length,
+    [invoices, clients]
+  );
+
+  const handleSyncFromInvoices = async () => {
+    if (!workspace || isReadOnlyAccountant || syncingFromInvoices) return;
+    setSyncingFromInvoices(true);
+    try {
+      const added = await syncClientsFromInvoices(workspace, invoices, clients);
+      if (added > 0) {
+        notify(`Do databáze klientů bylo doplněno ${added} klientů z vystavených faktur.`);
+      } else {
+        notify('Všichni klienti z vystavených faktur už v databázi jsou.', 'info');
+      }
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Doplnění klientů z faktur selhalo.', 'error');
+    } finally {
+      setSyncingFromInvoices(false);
+    }
+  };
 
   const filtered = useMemo(() => {
     const q = deferredSearch.trim().toLowerCase();
@@ -167,18 +205,37 @@ export function ClientsView({ onCreateInvoiceForClient }: ClientsViewProps) {
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={() => {
-            setVatCheckResult(null);
-            setForm({ ...EMPTY_CLIENT });
-          }}
-          style={{ backgroundColor: palette.primary }}
-          className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-white rounded-lg hover:opacity-95 self-start md:self-auto whitespace-nowrap"
-        >
-          <Plus className="w-4 h-4" />
-          Nový klient
-        </button>
+        <div className="flex flex-wrap items-center gap-2 self-start md:self-auto">
+          {!isReadOnlyAccountant && missingFromInvoicesCount > 0 && (
+            <button
+              type="button"
+              onClick={handleSyncFromInvoices}
+              disabled={syncingFromInvoices}
+              className="inline-flex items-center gap-2 px-3.5 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 disabled:opacity-60 whitespace-nowrap"
+            >
+              {syncingFromInvoices ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <RefreshCw className="w-4 h-4" />
+              )}
+              Doplnit z faktur ({missingFromInvoicesCount})
+            </button>
+          )}
+          {!isReadOnlyAccountant && (
+            <button
+              type="button"
+              onClick={() => {
+                setVatCheckResult(null);
+                setForm({ ...EMPTY_CLIENT });
+              }}
+              style={{ backgroundColor: palette.primary }}
+              className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-white rounded-lg hover:opacity-95 whitespace-nowrap"
+            >
+              <Plus className="w-4 h-4" />
+              Nový klient
+            </button>
+          )}
+        </div>
       </div>
 
       {/* Search */}

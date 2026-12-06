@@ -583,6 +583,18 @@ export async function generateInvoicePdfBytes(invoice, company, paletteOverride,
     y += boxH + 12;
   }
 
+  const introText = String(invoice.introText || '').trim();
+  if (introText) {
+    const introLines = wrapText(introText, regular, 9, W);
+    const introH = introLines.length * 12;
+    need(introH + 24);
+    for (const line of introLines) {
+      drawText(page, line, left0, y, 9, regular, INK);
+      y += 12;
+    }
+    y += 6;
+  }
+
   const columns = tableColumns(W, showVat);
   const drawTableHeader = () => {
     need(18);
@@ -642,24 +654,18 @@ export async function generateInvoicePdfBytes(invoice, company, paletteOverride,
   const rawNotice = String(
     invoice.legalNotice || (invoice.reverseCharge ? REVERSE_CHARGE_LEGAL_TEXT : '')
   ).trim();
+  let noticeHeading = '';
+  let noticeWrapped = [];
+  let noticeH = 0;
   if (rawNotice) {
     const noticeLines = rawNotice.split('\n').map((l) => l.trim()).filter(Boolean);
     const body = noticeLines.length === 1 ? `Zákonná doložka: ${noticeLines[0]}` : noticeLines.map((l) => `• ${l}`).join('\n');
-    const heading = noticeLines.length > 1 ? 'Zákonné doložky a povinnosti:' : '';
-    const wrapped = [
-      ...(heading ? wrapText(heading, bold, 8, W - 16) : []),
+    noticeHeading = noticeLines.length > 1 ? 'Zákonné doložky a povinnosti:' : '';
+    noticeWrapped = [
+      ...(noticeHeading ? wrapText(noticeHeading, bold, 8, W - 16) : []),
       ...wrapText(body, regular, 8, W - 16),
     ];
-    const h = 10 + wrapped.length * 11;
-    need(h + 8);
-    drawRect(page, left0, y, W, h, PAPER, LINE, 0.6);
-    let ty = y + 6;
-    wrapped.forEach((line, i) => {
-      const font = heading && i === 0 ? bold : regular;
-      drawText(page, line, left0 + 8, ty, 8, font, i === 0 && heading ? INK : SLATE);
-      ty += 11;
-    });
-    y += h + 10;
+    noticeH = 10 + noticeWrapped.length * 11;
   }
 
   const summaryH = 28 + (showVat ? 16 : 0) + 22 + (invoice.status === 'PAID' || invoice.status === 'CANCELLED' ? 14 : 0);
@@ -683,6 +689,27 @@ export async function generateInvoicePdfBytes(invoice, company, paletteOverride,
   const fxH = fxLines.length ? 8 + fxLines.length * 11 : 0;
   const leftBlockH = breakdownH + fxH + noteH;
   const blockH = Math.max(summaryH, leftBlockH) + 4;
+
+  // Dynamic A4 spacing: when few items leave ample room on page 1, anchor recap & grand total cleanly
+  // toward the lower section of the page; when many items fill or span pages, keep compact spacing.
+  const totalBottomH = (noticeH > 0 ? noticeH + 10 : 0) + blockH;
+  const bottomAnchorY = CONTENT_BOTTOM - 28 - totalBottomH;
+  if (pages.length === 1 && y < bottomAnchorY) {
+    y = bottomAnchorY;
+  }
+
+  if (noticeH > 0) {
+    need(noticeH + 8);
+    drawRect(page, left0, y, W, noticeH, PAPER, LINE, 0.6);
+    let ty = y + 6;
+    noticeWrapped.forEach((line, i) => {
+      const font = noticeHeading && i === 0 ? bold : regular;
+      drawText(page, line, left0 + 8, ty, 8, font, i === 0 && noticeHeading ? INK : SLATE);
+      ty += 11;
+    });
+    y += noticeH + 10;
+  }
+
   need(blockH);
 
   if (showVat && totals.breakdown.length) {

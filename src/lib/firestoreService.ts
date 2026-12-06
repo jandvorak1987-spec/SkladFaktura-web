@@ -37,6 +37,8 @@ import {
   addDaysIso,
   calculateInvoiceTotals,
   czechAccountToIban,
+  extractNextCompanyCounter,
+  findDuplicateInvoiceNumber,
   formatCompanyAddress,
   hasAdminRights,
   nowSyncLabel,
@@ -1911,7 +1913,7 @@ export async function deleteStockMovements(params: {
 export async function saveClient(
   workspace: Workspace,
   client: Partial<Client> & { id?: string }
-): Promise<void> {
+): Promise<string> {
   const cleanName = (client.name || '').trim().slice(0, 200);
   if (!cleanName) throw new Error('Název klienta je povinný.');
 
@@ -1926,7 +1928,7 @@ export async function saveClient(
         memberEmails: workspace.memberEmails,
         name: cleanName,
         ico: (client.ico || '').trim().slice(0, 20),
-        dic: (client.dic || '').trim().slice(0, 25),
+        dic: (client.dic || '').trim().slice(0, 24),
         street: (client.street || '').trim().slice(0, 200),
         city: (client.city || '').trim().slice(0, 120),
         zip: (client.zip || '').trim().slice(0, 20),
@@ -1938,11 +1940,12 @@ export async function saveClient(
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
+      return ref.id;
     } else {
       await updateDoc(doc(coll, client.id), {
         name: cleanName,
         ico: (client.ico || '').trim().slice(0, 20),
-        dic: (client.dic || '').trim().slice(0, 25),
+        dic: (client.dic || '').trim().slice(0, 24),
         street: (client.street || '').trim().slice(0, 200),
         city: (client.city || '').trim().slice(0, 120),
         zip: (client.zip || '').trim().slice(0, 20),
@@ -1953,7 +1956,132 @@ export async function saveClient(
         notes: (client.notes || '').trim().slice(0, 500),
         updatedAt: serverTimestamp(),
       });
+      return client.id;
     }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `workspaces/${workspace.id}/clients`);
+  }
+}
+
+function normalizeClientKey(value: string): string {
+  return (value || '')
+    .trim()
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/\s+/g, ' ');
+}
+
+function isGenericWalkInClientName(name: string): boolean {
+  const key = normalizeClientKey(name);
+  return (
+    !key ||
+    key === 'konecny zakaznik' ||
+    key === 'konecny zakaznik (prodejka)' ||
+    key === 'zakaznik' ||
+    key === 'pokladni prodej'
+  );
+}
+
+export interface InvoiceDerivedClient {
+  name: string;
+  ico: string;
+  dic: string;
+  street: string;
+  city: string;
+  zip: string;
+  email: string;
+}
+
+/**
+ * Extracts unique clients appearing on existing invoices that are not yet saved in the clients directory.
+ */
+export function findMissingClientsFromInvoices(
+  invoices: Invoice[],
+  existingClients: Client[],
+): InvoiceDerivedClient[] {
+  const seenIcos = new Set<string>();
+  const seenNames = new Set<string>();
+
+  for (const c of existingClients) {
+    const cleanIco = (c.ico || '').replace(/\D/g, '');
+    if (cleanIco.length >= 6) seenIcos.add(cleanIco);
+    const nameKey = normalizeClientKey(c.name || '');
+    if (nameKey) seenNames.add(nameKey);
+  }
+
+  // Sort newest invoices first so we capture the most up-to-date client details
+  const sorted = [...invoices].sort((a, b) => (b.issueDate || '').localeCompare(a.issueDate || ''));
+  const missing: InvoiceDerivedClient[] = [];
+
+  for (const inv of sorted) {
+    const rawName = (inv.clientName || '').trim();
+    if (isGenericWalkInClientName(rawName)) continue;
+
+    const cleanIco = (inv.clientIco || '').replace(/\D/g, '');
+    const nameKey = normalizeClientKey(rawName);
+    if ((cleanIco.length >= 6 && seenIcos.has(cleanIco)) || seenNames.has(nameKey)) {
+      continue;
+    }
+
+    if (cleanIco.length >= 6) seenIcos.add(cleanIco);
+    seenNames.add(nameKey);
+    missing.push({
+      name: rawName.slice(0, 200),
+      ico: (inv.clientIco || '').trim().slice(0, 20),
+      dic: (inv.clientDic || '').trim().slice(0, 24),
+      street: (inv.clientStreet || '').trim().slice(0, 200),
+      city: (inv.clientCity || '').trim().slice(0, 120),
+      zip: (inv.clientZip || '').trim().slice(0, 20),
+      email: (inv.clientEmail || '').trim().slice(0, 160),
+    });
+  }
+
+  return missing;
+}
+
+/**
+ * Imports unique clients from issued invoices into /workspaces/{workspaceId}/clients (idempotent).
+ */
+export async function syncClientsFromInvoices(
+  workspace: Workspace,
+  invoices: Invoice[],
+  existingClients: Client[],
+): Promise<number> {
+  const missing = findMissingClientsFromInvoices(invoices, existingClients);
+  if (missing.length === 0) return 0;
+
+  const root = wsRoot(workspace.id);
+  const coll = collection(root, 'clients');
+  const CHUNK_SIZE = 400;
+
+  try {
+    for (let i = 0; i < missing.length; i += CHUNK_SIZE) {
+      const chunk = missing.slice(i, i + CHUNK_SIZE);
+      const batch = writeBatch(db);
+      for (const c of chunk) {
+        const ref = doc(coll);
+        batch.set(ref, {
+          workspaceId: workspace.id,
+          memberEmails: workspace.memberEmails,
+          name: c.name,
+          ico: c.ico,
+          dic: c.dic,
+          street: c.street,
+          city: c.city,
+          zip: c.zip,
+          country: 'Česká republika',
+          email: c.email,
+          phone: '',
+          bankAccount: '',
+          notes: 'Automaticky doplněno z vystavených faktur',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+      await batch.commit();
+    }
+    return missing.length;
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `workspaces/${workspace.id}/clients`);
   }
@@ -1994,6 +2122,7 @@ export interface CreateInvoicePayload {
   clientStreet: string;
   clientCity: string;
   clientZip: string;
+  introText?: string;
   note: string;
   deductFromStock: boolean;
   markPaidImmediately?: boolean;
@@ -2005,6 +2134,7 @@ export async function issueInvoice(params: {
   workspace: Workspace;
   inventory: InventoryItem[];
   payload: CreateInvoicePayload;
+  existingCompanyInvoices?: Invoice[];
 }): Promise<string> {
   const { workspace, inventory, payload } = params;
   const { company } = payload;
@@ -2058,6 +2188,23 @@ export async function issueInvoice(params: {
   const root = wsRoot(workspace.id);
   const invRef = doc(collection(root, 'invoices'));
   const invNum = payload.invoiceNumber.trim().slice(0, 40);
+  if (!invNum) {
+    throw new Error('Vyplňte číslo dokladu.');
+  }
+  if (params.existingCompanyInvoices && params.existingCompanyInvoices.length > 0) {
+    const dup = findDuplicateInvoiceNumber(invNum, params.existingCompanyInvoices);
+    if (dup) {
+      if (dup.status === 'PAID') {
+        throw new Error(
+          `Číslo faktury ${invNum} již existuje a je uhrazeno (${dup.clientName}). Nelze vystavit další doklad se stejným číslem.`
+        );
+      }
+      throw new Error(
+        `Číslo dokladu ${invNum} již existuje (${dup.clientName}). Zvolte prosím jiné číslo.`
+      );
+    }
+  }
+
   const vs = (payload.variableSymbol.trim() || invNum.replace(/\D/g, '')).slice(0, 20);
   const legalNotice = (
     payload.legalNotice ??
@@ -2066,7 +2213,8 @@ export async function issueInvoice(params: {
       : '')
   )
     .trim()
-    .slice(0, 1500);
+    .slice(0, 600);
+  const introText = (payload.introText || '').trim().slice(0, 500);
 
   const shouldMoveStock = Boolean(payload.deductFromStock) && docType !== 'QUOTE' && docType !== 'PROFORMA';
 
@@ -2077,7 +2225,7 @@ export async function issueInvoice(params: {
     companyId: company.id,
     companyName: (company.name || 'Firma').slice(0, 160),
     companyIco: company.ico.slice(0, 20),
-    companyDic: company.dic.slice(0, 25),
+    companyDic: company.dic.slice(0, 24),
     companyAddress: formatCompanyAddress(company).slice(0, 260),
     companyBankAccount: company.bankAccount.slice(0, 40),
     companyIban: (company.iban.trim() || czechAccountToIban(company.bankAccount) || '')
@@ -2101,7 +2249,7 @@ export async function issueInvoice(params: {
     clientId: payload.clientId.slice(0, 64),
     clientName: resolvedClientName,
     clientIco: payload.clientIco.trim().slice(0, 20),
-    clientDic: payload.clientDic.trim().slice(0, 25),
+    clientDic: payload.clientDic.trim().slice(0, 24),
     clientStreet: payload.clientStreet.trim().slice(0, 200),
     clientCity: payload.clientCity.trim().slice(0, 120),
     clientZip: payload.clientZip.trim().slice(0, 20),
@@ -2115,6 +2263,7 @@ export async function issueInvoice(params: {
     paidAmount: paidImmediately ? totals.totalWithVat : 0,
     paidDate: paidImmediately ? payload.issueDate.slice(0, 20) : '',
     matchedTransactionId: '',
+    introText,
     note: payload.note.trim().slice(0, 500),
     deductedFromStock: shouldMoveStock,
     exportedToPohoda: false,
@@ -2127,7 +2276,7 @@ export async function issueInvoice(params: {
   // Increment company nextInvoiceNumber atomically only for standard tax invoices
   if (docType === 'INVOICE') {
     batch.update(doc(root, 'companies', company.id), {
-      nextInvoiceNumber: Math.max(1, Math.floor((company.nextInvoiceNumber || 1) + 1)),
+      nextInvoiceNumber: Math.max(1, Math.floor(extractNextCompanyCounter(company, invNum))),
       updatedAt: serverTimestamp(),
     });
   }
@@ -2193,6 +2342,7 @@ export async function editInvoice(params: {
   inventory: InventoryItem[];
   isAdmin: boolean;
   payload: CreateInvoicePayload;
+  existingCompanyInvoices?: Invoice[];
 }): Promise<string> {
   const { workspace, originalInvoice, inventory, isAdmin, payload } = params;
   if (originalInvoice.status === 'CANCELLED') {
@@ -2228,6 +2378,26 @@ export async function editInvoice(params: {
 
   const root = wsRoot(workspace.id);
   const invNum = payload.invoiceNumber.trim().slice(0, 40);
+  if (!invNum) {
+    throw new Error('Vyplňte číslo dokladu.');
+  }
+  if (params.existingCompanyInvoices && params.existingCompanyInvoices.length > 0) {
+    const dup = findDuplicateInvoiceNumber(
+      invNum,
+      params.existingCompanyInvoices,
+      originalInvoice.id,
+    );
+    if (dup) {
+      if (dup.status === 'PAID') {
+        throw new Error(
+          `Číslo faktury ${invNum} již existuje a je uhrazeno (${dup.clientName}). Stejné číslo nelze použít.`
+        );
+      }
+      throw new Error(
+        `Číslo dokladu ${invNum} již existuje (${dup.clientName}). Zvolte prosím jiné číslo.`
+      );
+    }
+  }
   const vs = (payload.variableSymbol.trim() || invNum.replace(/\D/g, '')).slice(0, 20);
 
   // Compute inventory delta (oldDeducted - newDeducted): positive = return to stock, negative = additional issue
@@ -2306,7 +2476,8 @@ export async function editInvoice(params: {
       : '')
   )
     .trim()
-    .slice(0, 1500);
+    .slice(0, 600);
+  const introText = (payload.introText ?? originalInvoice.introText ?? '').trim().slice(0, 500);
 
   const editableFields = {
     invoiceNumber: invNum,
@@ -2328,13 +2499,14 @@ export async function editInvoice(params: {
     clientId: payload.clientId.slice(0, 64),
     clientName: payload.clientName.trim().slice(0, 200),
     clientIco: payload.clientIco.trim().slice(0, 20),
-    clientDic: payload.clientDic.trim().slice(0, 25),
+    clientDic: payload.clientDic.trim().slice(0, 24),
     clientStreet: payload.clientStreet.trim().slice(0, 200),
     clientCity: payload.clientCity.trim().slice(0, 120),
     clientZip: payload.clientZip.trim().slice(0, 20),
     totalWithoutVat: recomputedTotals.totalWithoutVat,
     totalVat: recomputedTotals.totalVat,
     totalWithVat: recomputedTotals.totalWithVat,
+    introText,
     note: payload.note.trim().slice(0, 500),
     deductedFromStock: Boolean(payload.deductFromStock),
     invoiceTemplate: payload.invoiceTemplate || company.invoiceTemplate || 'CLASSIC',

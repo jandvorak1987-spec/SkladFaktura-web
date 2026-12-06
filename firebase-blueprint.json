@@ -198,6 +198,7 @@
         "paidAmount": { "type": "number" },
         "paidDate": { "type": "string" },
         "matchedTransactionId": { "type": "string" },
+        "introText": { "type": "string" },
         "note": { "type": "string" },
         "deductedFromStock": { "type": "boolean" },
         "exportedToPohoda": { "type": "boolean" },

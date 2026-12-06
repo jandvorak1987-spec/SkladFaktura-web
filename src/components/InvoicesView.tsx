@@ -33,6 +33,7 @@ import {
   ShieldCheck,
   Trash2,
   TrendingUp,
+  UserPlus,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { QtyInput, parseQtyNumber } from './QtyInput';
@@ -48,6 +49,7 @@ import {
   editInvoice,
   issueInvoice,
   markInvoicePaid,
+  saveClient,
   updateInvoiceTemplate,
   type BulkInvoicePatch,
 } from '../lib/firestoreService';
@@ -58,9 +60,11 @@ import {
   buildCzechSpdQr,
   calculateInvoiceTotals,
   computeInvoiceProfitStats,
+  computeNextSequentialInvoiceNumber,
   czechAccountToIban,
   daysUntilDue,
   downloadTextFile,
+  findDuplicateInvoiceNumber,
   formatCzk,
   formatDateCz,
   formatQty,
@@ -70,7 +74,6 @@ import {
   getRecurringLabel,
   isInvoiceOverdue,
   lineTotalWithoutVat,
-  previewNextInvoiceNumber,
   round2,
   toIsoDate,
 } from '../lib/format';
@@ -92,6 +95,7 @@ import {
 
 interface InvoicesViewProps {
   initialCreateTrigger?: number;
+  listResetTrigger?: number;
   prefillClient?: Client | null;
   onClearPrefillClient?: () => void;
   initialAiDraft?: AiInvoiceDraft | null;
@@ -364,7 +368,7 @@ function InvoiceDocumentPreview({
   const docTitle = getDocumentTypeTitle(docType, vatPayer);
 
   const bodyContent = (
-    <div className="space-y-6 text-slate-900">
+    <div className="flex flex-col gap-6 text-slate-900 min-h-[245mm] print:min-h-[262mm]">
       {/* Header */}
       {isBanner ? (
         <div
@@ -561,6 +565,13 @@ function InvoiceDocumentPreview({
         </div>
       )}
 
+      {/* Optional intro text above items */}
+      {invoice.introText && invoice.introText.trim() && (
+        <p className="text-xs text-slate-800 leading-relaxed whitespace-pre-line">
+          {invoice.introText.trim()}
+        </p>
+      )}
+
       {/* Items table */}
       <div className="overflow-x-auto">
         <table className="w-full text-left border-collapse text-xs">
@@ -613,6 +624,8 @@ function InvoiceDocumentPreview({
         </table>
       </div>
 
+      {/* Dynamic bottom section: stretches cleanly to bottom of A4 when few items, compacts automatically when many */}
+      <div className="mt-auto pt-4 space-y-4">
       {/* Statutory obligations & legal notices */}
       {(() => {
         const rawNotice = (
@@ -740,6 +753,7 @@ function InvoiceDocumentPreview({
           )}
         </div>
       </div>
+      </div>
     </div>
   );
 
@@ -765,6 +779,7 @@ function InvoiceDocumentPreview({
 
 export function InvoicesView({
   initialCreateTrigger = 0,
+  listResetTrigger = 0,
   prefillClient = null,
   onClearPrefillClient,
   initialAiDraft = null,
@@ -813,6 +828,7 @@ export function InvoicesView({
   const [recurringInterval, setRecurringInterval] = useState<RecurringInterval>('NONE');
   const [deductFromStock, setDeductFromStock] = useState(true);
   const [markPaidImmediately, setMarkPaidImmediately] = useState(false);
+  const [introText, setIntroText] = useState('');
   const [note, setNote] = useState('');
 
   const [clientId, setClientId] = useState('');
@@ -823,12 +839,15 @@ export function InvoicesView({
   const [clientCity, setClientCity] = useState('');
   const [clientZip, setClientZip] = useState('');
   const [clientEmail, setClientEmail] = useState('');
+  const [saveClientOnIssue, setSaveClientOnIssue] = useState(false);
+  const [savingClientInline, setSavingClientInline] = useState(false);
 
   const [items, setItems] = useState<InvoiceLineItem[]>([]);
   const [aresBusy, setAresBusy] = useState(false);
   const [vatBusy, setVatBusy] = useState(false);
   const [clientVatResult, setClientVatResult] = useState<VatCheckResult | null>(null);
   const [saving, setSaving] = useState(false);
+  const [markingPaidId, setMarkingPaidId] = useState<string | null>(null);
   const [deleteConfirmInvoice, setDeleteConfirmInvoice] = useState<Invoice | null>(null);
   const [deletingInvoice, setDeletingInvoice] = useState(false);
   const [selectedBulkIds, setSelectedBulkIds] = useState<Set<string>>(() => new Set());
@@ -868,15 +887,67 @@ export function InvoicesView({
     return { byId, bySku, byName };
   }, [inventory]);
 
+  const nextSequentialInvoiceNumber = useMemo(
+    () =>
+      activeCompany
+        ? computeNextSequentialInvoiceNumber(activeCompany, companyInvoices)
+        : '20260001',
+    [activeCompany, companyInvoices]
+  );
+
+  const duplicateInvoiceConflict = useMemo(
+    () =>
+      findDuplicateInvoiceNumber(
+        invoiceNumber,
+        companyInvoices,
+        mode === 'EDIT' ? editingInvoice?.id : undefined
+      ),
+    [invoiceNumber, companyInvoices, mode, editingInvoice]
+  );
+
+  const matchedExistingClient = useMemo(() => {
+    if (clientId) {
+      const byId = clients.find((c) => c.id === clientId);
+      if (byId) return byId;
+    }
+    const cleanIco = clientIco.replace(/\D/g, '');
+    if (cleanIco.length >= 6) {
+      const byIco = clients.find((c) => c.ico.replace(/\D/g, '') === cleanIco);
+      if (byIco) return byIco;
+    }
+    const cleanName = clientName.trim().toLowerCase();
+    if (cleanName) {
+      const byName = clients.find((c) => c.name.trim().toLowerCase() === cleanName);
+      if (byName) return byName;
+    }
+    return null;
+  }, [clients, clientId, clientIco, clientName]);
+
   const suggestNumberForType = (type: InvoiceDocumentType, refNum?: string) => {
-    const baseNext = activeCompany ? previewNextInvoiceNumber(activeCompany) : `20260001`;
+    if (type === 'INVOICE') return nextSequentialInvoiceNumber;
+    const used = new Set(
+      companyInvoices.map((i) => (i.invoiceNumber || '').trim().toLowerCase()).filter(Boolean)
+    );
     const stamp = toIsoDate().replace(/-/g, '').slice(2);
-    const seq = String(companyInvoices.length + 1).padStart(3, '0');
-    if (type === 'SIMPLIFIED') return `PRO-${stamp}-${seq}`;
-    if (type === 'PROFORMA') return `ZAL-${stamp}-${seq}`;
-    if (type === 'QUOTE') return `NAB-${stamp}-${seq}`;
-    if (type === 'CREDIT_NOTE') return refNum ? `DOB-${refNum}` : `DOB-${stamp}-${seq}`;
-    return baseNext;
+    const prefix =
+      type === 'SIMPLIFIED'
+        ? `PRO-${stamp}-`
+        : type === 'PROFORMA'
+          ? `ZAL-${stamp}-`
+          : type === 'QUOTE'
+            ? `NAB-${stamp}-`
+            : `DOB-${stamp}-`;
+    if (type === 'CREDIT_NOTE' && refNum) {
+      const direct = `DOB-${refNum}`;
+      if (!used.has(direct.toLowerCase())) return direct;
+    }
+    let counter = companyInvoices.length + 1;
+    let candidate = `${prefix}${String(counter).padStart(3, '0')}`;
+    while (used.has(candidate.toLowerCase()) && counter < 9999) {
+      counter += 1;
+      candidate = `${prefix}${String(counter).padStart(3, '0')}`;
+    }
+    return candidate;
   };
 
   const fetchCnbRate = async (targetCurrency: string) => {
@@ -961,7 +1032,9 @@ export function InvoicesView({
       initialType === 'INVOICE' || initialType === 'CREDIT_NOTE' || initialType === 'SIMPLIFIED'
     );
     setMarkPaidImmediately(isSimplifiedInit);
+    setIntroText('');
     setNote('');
+    setSaveClientOnIssue(false);
 
     if (client) {
       setClientId(client.id);
@@ -1029,7 +1102,9 @@ export function InvoicesView({
     setRelatedInvoiceNumber(overrides.related ?? '');
     setRecurringInterval(overrides.recurring ?? 'NONE');
     setDeductFromStock(overrides.deduct);
+    setIntroText(source.introText || '');
     setNote(source.note || '');
+    setSaveClientOnIssue(false);
     setClientId(source.clientId || '');
     setClientName(source.clientName || '');
     setClientIco(source.clientIco || '');
@@ -1139,7 +1214,9 @@ export function InvoicesView({
     setRelatedInvoiceNumber(source.relatedInvoiceNumber || '');
     setRecurringInterval(source.recurringInterval || 'NONE');
     setDeductFromStock(source.deductedFromStock);
+    setIntroText(source.introText || '');
     setNote(source.note || '');
+    setSaveClientOnIssue(false);
     setClientId(source.clientId || '');
     setClientName(source.clientName || '');
     setClientIco(source.clientIco || '');
@@ -1181,7 +1258,9 @@ export function InvoicesView({
     setRelatedInvoiceNumber('');
     setRecurringInterval('NONE');
     setMarkPaidImmediately(docType === 'SIMPLIFIED');
+    setIntroText('');
     setNote(draft.note || '');
+    setSaveClientOnIssue(false);
 
     const matchedClient =
       clients.find((c) => draft.matchedClientId && c.id === draft.matchedClientId) ||
@@ -1277,6 +1356,15 @@ export function InvoicesView({
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initialAiDraft]);
+
+  useEffect(() => {
+    if (listResetTrigger > 0) {
+      setEditingInvoice(null);
+      setSelectedInvoiceId(null);
+      setDeliveryNoteMode(false);
+      setMode('LIST');
+    }
+  }, [listResetTrigger]);
 
   const filteredInvoices = useMemo(() => {
     const q = deferredSearch.trim().toLowerCase();
@@ -1478,6 +1566,7 @@ export function InvoicesView({
 
   const handleSelectClient = (id: string) => {
     setClientId(id);
+    setSaveClientOnIssue(false);
     const c = clients.find((x) => x.id === id);
     if (!c) return;
     setClientName(c.name);
@@ -1522,13 +1611,23 @@ export function InvoicesView({
     try {
       const s = await lookupAres(clean);
       const nextDic = s.dic || clientDic;
+      const existingByIco = clients.find((c) => c.ico.replace(/\D/g, '') === s.ico.replace(/\D/g, ''));
+      setClientId(existingByIco ? existingByIco.id : '');
       setClientIco(s.ico);
       setClientDic(nextDic);
       setClientName(s.name || clientName);
       setClientStreet(s.street || clientStreet);
       setClientCity(s.city || clientCity);
       setClientZip(s.zip || clientZip);
-      notify(`Načteno z ARES: ${s.name}`);
+      if (existingByIco && !clientEmail.trim() && existingByIco.email) {
+        setClientEmail(existingByIco.email);
+      }
+      setSaveClientOnIssue(!existingByIco);
+      notify(
+        existingByIco
+          ? `Načteno z ARES: ${s.name} (již uložen mezi klienty)`
+          : `Načteno z ARES: ${s.name} — můžete uložit mezi klienty.`
+      );
       if (nextDic && /^[A-Z]{2}[A-Z0-9]{2,14}$/.test(nextDic.replace(/\s+/g, '').toUpperCase())) {
         void runClientVatCheck(nextDic);
       }
@@ -1536,6 +1635,38 @@ export function InvoicesView({
       notify(err instanceof Error ? err.message : 'Dotaz na ARES selhal.', 'error');
     } finally {
       setAresBusy(false);
+    }
+  };
+
+  const handleSaveClientInline = async () => {
+    if (!workspace || isReadOnlyAccountant || savingClientInline) return;
+    const cleanName = clientName.trim();
+    if (!cleanName) {
+      notify('Vyplňte název odběratele před uložením mezi klienty.', 'error');
+      return;
+    }
+    setSavingClientInline(true);
+    try {
+      const savedId = await saveClient(workspace, {
+        name: cleanName,
+        ico: clientIco.trim(),
+        dic: clientDic.trim(),
+        street: clientStreet.trim(),
+        city: clientCity.trim(),
+        zip: clientZip.trim(),
+        country: 'Česká republika',
+        email: clientEmail.trim(),
+        phone: '',
+        bankAccount: '',
+        notes: 'Uloženo z formuláře faktury',
+      });
+      setClientId(savedId);
+      setSaveClientOnIssue(false);
+      notify(`Odběratel ${cleanName} byl uložen mezi klienty.`);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Uložení klienta selhalo.', 'error');
+    } finally {
+      setSavingClientInline(false);
     }
   };
 
@@ -1589,8 +1720,46 @@ export function InvoicesView({
       return;
     }
 
+    if (duplicateInvoiceConflict) {
+      notify(
+        duplicateInvoiceConflict.status === 'PAID'
+          ? `Číslo faktury ${invoiceNumber.trim()} již existuje a je uhrazeno (${duplicateInvoiceConflict.clientName}). Nelze jej znovu použít.`
+          : `Číslo dokladu ${invoiceNumber.trim()} již existuje (${duplicateInvoiceConflict.clientName}). Zvolte jiné číslo.`,
+        'error'
+      );
+      return;
+    }
+
     setSaving(true);
     try {
+      let resolvedClientId = matchedExistingClient?.id || clientId;
+      if (
+        !matchedExistingClient &&
+        saveClientOnIssue &&
+        !isSimplified &&
+        resolvedClientName
+      ) {
+        try {
+          resolvedClientId = await saveClient(workspace, {
+            name: resolvedClientName,
+            ico: clientIco.trim(),
+            dic: clientDic.trim(),
+            street: clientStreet.trim(),
+            city: clientCity.trim(),
+            zip: clientZip.trim(),
+            country: 'Česká republika',
+            email: clientEmail.trim(),
+            phone: '',
+            bankAccount: '',
+            notes: 'Uloženo při vystavení faktury',
+          });
+          setClientId(resolvedClientId);
+          setSaveClientOnIssue(false);
+        } catch (clientErr) {
+          console.warn('Auto save client on issue failed:', clientErr);
+        }
+      }
+
       const payload = {
         company: activeCompany,
         documentType,
@@ -1608,7 +1777,7 @@ export function InvoicesView({
           : legalNotice.trim(),
         relatedInvoiceNumber: relatedInvoiceNumber.trim(),
         recurringInterval,
-        clientId,
+        clientId: resolvedClientId,
         clientName: resolvedClientName,
         clientIco,
         clientDic,
@@ -1616,6 +1785,7 @@ export function InvoicesView({
         clientCity,
         clientZip,
         clientEmail: clientEmail.trim(),
+        introText: introText.trim(),
         note,
         deductFromStock:
           documentType === 'QUOTE' || documentType === 'PROFORMA' ? false : deductFromStock,
@@ -1633,6 +1803,7 @@ export function InvoicesView({
           inventory,
           isAdmin: isCurrentUserAdmin,
           payload,
+          existingCompanyInvoices: companyInvoices,
         });
         notify(`Změny na dokladu ${invoiceNumber} byly uloženy.`);
         setEditingInvoice(null);
@@ -1644,6 +1815,7 @@ export function InvoicesView({
           workspace,
           inventory,
           payload,
+          existingCompanyInvoices: companyInvoices,
         });
         notify(
           `${label} ${invoiceNumber} byla vystavena${markPaidImmediately ? ' a označena jako uhrazená' : ''}.`
@@ -1676,12 +1848,15 @@ export function InvoicesView({
   };
 
   const handleMarkPaid = async (inv: Invoice) => {
-    if (!workspace) return;
+    if (!workspace || markingPaidId) return;
+    setMarkingPaidId(inv.id);
     try {
       await markInvoicePaid(workspace.id, inv);
       notify(`Faktura ${inv.invoiceNumber} označena jako uhrazená.`);
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Akce se nezdařila.', 'error');
+    } finally {
+      setMarkingPaidId(null);
     }
   };
 
@@ -1806,11 +1981,13 @@ export function InvoicesView({
           clientCity: inv.clientCity || '',
           clientZip: inv.clientZip || '',
           clientEmail: inv.clientEmail || '',
+          introText: inv.introText || '',
           note: inv.note || '',
           deductFromStock: Boolean(inv.deductedFromStock),
           invoiceTemplate: inv.invoiceTemplate || activeCompany.invoiceTemplate || 'CLASSIC',
           items: inv.items,
         },
+        existingCompanyInvoices: companyInvoices,
       });
       setSelectedInvoiceId(updatedId);
       notify(`Zaokrouhlení DPH na dokladu ${inv.invoiceNumber} bylo přepočítáno dle § 37 ZDPH.`);
@@ -2285,8 +2462,19 @@ export function InvoicesView({
                     setInvoiceNumber(e.target.value);
                     setVariableSymbol(e.target.value.replace(/\D/g, ''));
                   }}
-                  className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg"
+                  className={`w-full px-3 py-2 text-sm font-mono border rounded-lg ${
+                    duplicateInvoiceConflict
+                      ? 'border-red-400 bg-red-50/50 text-red-900 focus:outline-none focus:border-red-500'
+                      : 'border-slate-200'
+                  }`}
                 />
+                {duplicateInvoiceConflict && (
+                  <p className="mt-1 text-[11px] font-medium text-red-600 leading-snug">
+                    {duplicateInvoiceConflict.status === 'PAID'
+                      ? `Číslo ${duplicateInvoiceConflict.invoiceNumber} již bylo uhrazeno (${duplicateInvoiceConflict.clientName}) — nelze jej znovu použít.`
+                      : `Číslo ${duplicateInvoiceConflict.invoiceNumber} již existuje (${duplicateInvoiceConflict.clientName}) — zvolte jiné číslo.`}
+                  </p>
+                )}
               </div>
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">Variabilní symbol</label>
@@ -2627,6 +2815,42 @@ export function InvoicesView({
                 />
               </div>
             </div>
+
+            {documentType !== 'SIMPLIFIED' && clientName.trim().length > 0 && (
+              <div className="pt-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2">
+                {matchedExistingClient ? (
+                  <span className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-700">
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    Odběratel je uložen v databázi klientů
+                  </span>
+                ) : (
+                  <>
+                    <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={saveClientOnIssue}
+                        onChange={(e) => setSaveClientOnIssue(e.target.checked)}
+                        className="rounded border-slate-300"
+                      />
+                      Uložit mezi klienty při vystavení
+                    </label>
+                    <button
+                      type="button"
+                      disabled={savingClientInline}
+                      onClick={handleSaveClientInline}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-800 bg-slate-100 hover:bg-slate-200 rounded-lg disabled:opacity-60 whitespace-nowrap"
+                    >
+                      {savingClientInline ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <UserPlus className="w-3.5 h-3.5" />
+                      )}
+                      Uložit mezi klienty
+                    </button>
+                  </>
+                )}
+              </div>
+            )}
           </div>
         </div>
 
@@ -2779,6 +3003,20 @@ export function InvoicesView({
                 Volný řádek
               </button>
             </div>
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1">
+              Text nad položkami (volitelný)
+            </label>
+            <input
+              type="text"
+              maxLength={500}
+              value={introText}
+              onChange={(e) => setIntroText(e.target.value)}
+              placeholder="např. Fakturujeme vám za: Tvorba grafiky pro Choco Bonté - divize dárky"
+              className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-slate-50 focus:bg-white focus:outline-none focus:border-slate-400"
+            />
           </div>
 
           <div className="overflow-x-auto">
@@ -3046,7 +3284,7 @@ export function InvoicesView({
           <p className="text-sm text-slate-500 mt-0.5 tabular-nums">
             {companyInvoices.length} vystavených dokladů · Další číslo{' '}
             <span className="font-mono text-slate-700">
-              {activeCompany ? previewNextInvoiceNumber(activeCompany) : '—'}
+              {activeCompany ? nextSequentialInvoiceNumber : '—'}
             </span>
           </p>
         </div>
@@ -3377,6 +3615,28 @@ export function InvoicesView({
                         onClick={(e) => e.stopPropagation()}
                       >
                         <div className="inline-flex items-center gap-1">
+                          {!isReadOnlyAccountant &&
+                            inv.status === 'ISSUED' &&
+                            rowDocType !== 'QUOTE' && (
+                              <button
+                                type="button"
+                                disabled={markingPaidId === inv.id}
+                                onClick={() => handleMarkPaid(inv)}
+                                title={
+                                  isRowCredit
+                                    ? 'Označit dobropis jako vypořádaný'
+                                    : 'Označit fakturu jako uhrazenou'
+                                }
+                                className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium text-emerald-700 bg-emerald-50 border border-emerald-200 hover:bg-emerald-100 rounded-md disabled:opacity-60"
+                              >
+                                {markingPaidId === inv.id ? (
+                                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                ) : (
+                                  <CheckCircle2 className="w-3.5 h-3.5" />
+                                )}
+                                {isRowCredit ? 'Vypořádáno' : 'Uhrazeno'}
+                              </button>
+                            )}
                           <button
                             type="button"
                             onClick={async () => {

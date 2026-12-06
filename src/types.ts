@@ -186,6 +186,7 @@ export interface Invoice {
   paidAmount: number;
   paidDate: string;
   matchedTransactionId: string;
+  introText?: string;
   note: string;
   deductedFromStock: boolean;
   exportedToPohoda: boolean;
