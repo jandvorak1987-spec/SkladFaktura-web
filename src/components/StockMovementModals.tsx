@@ -3,6 +3,7 @@ import { AlertTriangle, Check, Edit3, Link2, Loader2, Search, Trash2, X } from '
 import { QtyInput, parseQtyNumber } from './QtyInput';
 import { deleteStockMovements, updateStockMovement } from '../lib/firestoreService';
 import { formatCzk, formatQty, formatTimestampCz, round2 } from '../lib/format';
+import { matchesNameQuery } from '../lib/priceBreakdown';
 import type { InventoryItem, MovementType, StockMovement, Warehouse, Workspace } from '../types';
 
 interface EditMovementModalProps {
@@ -52,15 +53,10 @@ export function EditMovementModal({
   const whMap = useMemo(() => new Map(warehouses.map((w) => [w.id, w.name])), [warehouses]);
 
   const filteredCards = useMemo(() => {
-    const q = cardSearch.trim().toLowerCase();
+    const q = cardSearch.trim();
     const sorted = [...inventory].sort((a, b) => a.name.localeCompare(b.name, 'cs'));
     if (!q) return sorted;
-    return sorted.filter(
-      (i) =>
-        i.name.toLowerCase().includes(q) ||
-        i.sku.toLowerCase().includes(q) ||
-        (i.ean || '').toLowerCase().includes(q)
-    );
+    return sorted.filter((i) => matchesNameQuery(i, q));
   }, [inventory, cardSearch]);
 
   const selectedCard = useMemo(

@@ -55,6 +55,11 @@ import {
   isSyntheticSku,
   normalizeSkuKey,
 } from './bankParser';
+import {
+  appendAliasToInventoryNotes,
+  composeInventoryNotesWithMeta,
+  parseInventoryProductMeta,
+} from './productUnification';
 
 function normalizeEmail(user: User): string {
   return (user.email || '').trim().toLowerCase();
@@ -1320,14 +1325,14 @@ export async function commitBulkStockIn(params: {
       const ean = (line.ean || '').trim().slice(0, 40);
       const lineCategory = (line.category ?? '').trim().slice(0, 80) || cleanDefaultCategory;
 
-      // Fallback exact match in target warehouse if user did not explicitly force "new card"
+      // Fallback exact/alias/flavor match in target warehouse if user did not explicitly force "new card"
       if (!existing && !line.manualMatchLock) {
         const nameKey = normalizeKey(name);
         existing = existingInventory.find(
           (inv) =>
             inv.warehouseId === safeWh &&
             ((ean.length >= 8 && inv.ean === ean) ||
-              (nameKey.length >= 2 && areNamesCompatible(inv.name, name)))
+              (nameKey.length >= 2 && areNamesCompatible(inv.name, name, inv.notes)))
         );
       }
 
@@ -1345,6 +1350,7 @@ export async function commitBulkStockIn(params: {
         const nextQty = round2(baseQty + qty);
         runningQty.set(existing.id, nextQty);
 
+        const nextNotes = appendAliasToInventoryNotes(existing.notes, name, existing.name);
         const updatePatch: Record<string, unknown> = {
           quantity: nextQty,
           purchasePrice: purchasePrice > 0 ? purchasePrice : Number(existing.purchasePrice || 0),
@@ -1355,6 +1361,10 @@ export async function commitBulkStockIn(params: {
         if (lineCategory && !existing.category) {
           updatePatch.category = lineCategory;
         }
+        if (nextNotes !== (existing.notes || '')) {
+          updatePatch.notes = nextNotes;
+          existing.notes = nextNotes;
+        }
         batch.update(doc(root, 'inventory', existing.id), updatePatch);
         onCardMutated?.({
           ...existing,
@@ -1362,6 +1372,7 @@ export async function commitBulkStockIn(params: {
           purchasePrice: purchasePrice > 0 ? purchasePrice : Number(existing.purchasePrice || 0),
           salePrice: salePrice > 0 ? salePrice : Number(existing.salePrice || 0),
           category: existing.category || lineCategory,
+          notes: nextNotes,
         });
       } else {
         const dedupKey = `${safeWh}::${normalizeKey(name)}`;
@@ -1472,6 +1483,188 @@ export async function commitBulkStockIn(params: {
   }
 
   return selected.length;
+}
+
+/**
+ * Updates a single inventory item's unified flavor label ([Příchuť: ...]) and supplier name aliases
+ * ([Aliasy: ...]) inside `notes` while preserving [Cena: ...] and user notes.
+ */
+export async function updateInventoryProductMeta(params: {
+  workspaceId: string;
+  item: InventoryItem;
+  flavor?: string;
+  aliases?: string[];
+  newName?: string;
+}): Promise<void> {
+  const { workspaceId, item, flavor, aliases, newName } = params;
+  const nextNotes = composeInventoryNotesWithMeta(item.notes, { flavor, aliases });
+  const patch: Record<string, unknown> = {
+    notes: nextNotes,
+    updatedAt: serverTimestamp(),
+  };
+  if (newName && newName.trim() && newName.trim() !== item.name) {
+    patch.name = newName.trim().slice(0, 200);
+  }
+  const path = `workspaces/${workspaceId}/inventory/${item.id}`;
+  try {
+    await updateDoc(doc(wsRoot(workspaceId), 'inventory', item.id), patch);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+/**
+ * Merges duplicate/variant inventory cards from different suppliers into one canonical master card:
+ * - Sums stock quantities into the master card
+ * - Preserves best non-empty EAN / category / prices
+ * - Stores all merged variant names & aliases into master.notes ([Aliasy: ...]) + optional [Příchuť: ...]
+ *   so future delivery notes from any supplier automatically map to the unified master card
+ * - Re-links stock movements from merged cards to the master card and deletes the duplicate cards
+ */
+export async function mergeInventoryItemsIntoCanonical(params: {
+  workspace: Workspace;
+  activeCompanyId: string;
+  masterItem: InventoryItem;
+  duplicateItems: InventoryItem[];
+  canonicalName?: string;
+  canonicalFlavor?: string;
+  extraAliases?: string[];
+  movements?: StockMovement[];
+}): Promise<{ mergedCount: number; totalQuantity: number }> {
+  const {
+    workspace,
+    activeCompanyId,
+    masterItem,
+    duplicateItems,
+    canonicalName,
+    canonicalFlavor,
+    extraAliases = [],
+    movements = [],
+  } = params;
+
+  const duplicates = duplicateItems.filter((d) => d.id !== masterItem.id);
+  if (duplicates.length === 0) {
+    return { mergedCount: 0, totalQuantity: masterItem.quantity };
+  }
+
+  const root = wsRoot(workspace.id);
+  const resolvedName = (canonicalName?.trim() || masterItem.name).slice(0, 200);
+  const addedQty = round2(duplicates.reduce((s, d) => s + Number(d.quantity || 0), 0));
+  const totalQuantity = round2(Number(masterItem.quantity || 0) + addedQty);
+
+  const bestEan = (
+    masterItem.ean?.trim() ||
+    duplicates.find((d) => (d.ean || '').replace(/\D/g, '').length >= 8)?.ean?.trim() ||
+    ''
+  ).slice(0, 40);
+
+  const bestCategory = (
+    masterItem.category?.trim() ||
+    duplicates.find((d) => (d.category || '').trim())?.category?.trim() ||
+    ''
+  ).slice(0, 80);
+
+  const bestPurchase =
+    masterItem.purchasePrice > 0
+      ? masterItem.purchasePrice
+      : duplicates.find((d) => d.purchasePrice > 0)?.purchasePrice || 0;
+  const bestSale =
+    masterItem.salePrice > 0
+      ? masterItem.salePrice
+      : duplicates.find((d) => d.salePrice > 0)?.salePrice || 0;
+
+  // Collect all aliases: old master name (if renamed), all duplicate names, all existing aliases
+  const masterMeta = parseInventoryProductMeta(masterItem.notes);
+  const collectedAliases: string[] = [...masterMeta.aliases, ...extraAliases];
+  if (masterItem.name.trim() && masterItem.name.trim() !== resolvedName) {
+    collectedAliases.push(masterItem.name.trim());
+  }
+  for (const dup of duplicates) {
+    if (dup.name.trim() && dup.name.trim() !== resolvedName) {
+      collectedAliases.push(dup.name.trim());
+    }
+    const dupMeta = parseInventoryProductMeta(dup.notes);
+    collectedAliases.push(...dupMeta.aliases);
+  }
+
+  const nextFlavor =
+    canonicalFlavor !== undefined
+      ? canonicalFlavor.trim()
+      : masterMeta.flavor ||
+        duplicates.map((d) => parseInventoryProductMeta(d.notes).flavor).find(Boolean) ||
+        '';
+
+  const nextNotes = composeInventoryNotesWithMeta(masterItem.notes, {
+    flavor: nextFlavor,
+    aliases: collectedAliases,
+  });
+
+  const duplicateIds = new Set(duplicates.map((d) => d.id));
+  const linkedMovements = movements.filter((m) => m.itemId && duplicateIds.has(m.itemId));
+
+  // Commit master update + duplicate deletes + audit movement + relinked movements in safe chunks
+  const masterBatch = writeBatch(db);
+  masterBatch.update(doc(root, 'inventory', masterItem.id), {
+    name: resolvedName,
+    quantity: totalQuantity,
+    ean: bestEan,
+    category: bestCategory,
+    purchasePrice: round2(bestPurchase),
+    salePrice: round2(bestSale),
+    notes: nextNotes,
+    updatedAt: serverTimestamp(),
+  });
+
+  for (const dup of duplicates) {
+    masterBatch.delete(doc(root, 'inventory', dup.id));
+  }
+
+  if (addedQty !== 0) {
+    masterBatch.set(doc(collection(root, 'stockMovements')), {
+      workspaceId: workspace.id,
+      memberEmails: workspace.memberEmails,
+      itemId: masterItem.id,
+      itemName: resolvedName,
+      itemSku: masterItem.sku,
+      warehouseId: masterItem.warehouseId,
+      companyId: activeCompanyId || 'company_1',
+      movementType: 'ADJUSTMENT',
+      quantityDelta: addedQty,
+      unit: masterItem.unit || 'ks',
+      unitPrice: round2(bestPurchase),
+      documentRef: 'SJEDNOCENÍ',
+      note: `Sloučeno ${duplicates.length} karet (${duplicates.map((d) => d.name).join(', ')})`.slice(
+        0,
+        300
+      ),
+      createdAt: serverTimestamp(),
+    });
+  }
+
+  try {
+    await masterBatch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `workspaces/${workspace.id}/inventory`);
+  }
+
+  // Re-link historical stock movements in batches of 400 (non-fatal if skipped)
+  for (let i = 0; i < linkedMovements.length; i += 400) {
+    const chunk = linkedMovements.slice(i, i + 400);
+    const movBatch = writeBatch(db);
+    for (const mov of chunk) {
+      movBatch.update(doc(root, 'stockMovements', mov.id), {
+        itemId: masterItem.id,
+        itemSku: masterItem.sku,
+      });
+    }
+    try {
+      await movBatch.commit();
+    } catch {
+      // Non-fatal: master card & duplicate cleanup already succeeded
+    }
+  }
+
+  return { mergedCount: duplicates.length, totalQuantity };
 }
 
 /**

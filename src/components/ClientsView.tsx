@@ -21,6 +21,7 @@ import {
   syncClientsFromInvoices,
 } from '../lib/firestoreService';
 import { getCompanyPalette } from '../lib/format';
+import { matchesFulltextQuery } from '../lib/priceBreakdown';
 import type { Client, VatCheckResult } from '../types';
 
 interface ClientsViewProps {
@@ -101,15 +102,13 @@ export function ClientsView({ onCreateInvoiceForClient }: ClientsViewProps) {
   };
 
   const filtered = useMemo(() => {
-    const q = deferredSearch.trim().toLowerCase();
+    const q = deferredSearch.trim();
     if (!q) return clients;
-    return clients.filter(
-      (c) =>
-        c.name.toLowerCase().includes(q) ||
-        c.ico.toLowerCase().includes(q) ||
-        c.dic.toLowerCase().includes(q) ||
-        c.city.toLowerCase().includes(q) ||
-        c.email.toLowerCase().includes(q)
+    return clients.filter((c) =>
+      matchesFulltextQuery(
+        [c.name, c.ico, c.dic, c.street, c.city, c.zip, c.email, c.phone, c.notes],
+        q
+      )
     );
   }, [clients, deferredSearch]);
 

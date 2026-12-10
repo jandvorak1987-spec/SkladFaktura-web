@@ -10,6 +10,7 @@ import {
   X,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
+import { matchesFulltextQuery } from '../lib/priceBreakdown';
 import type { AiInvoiceDraft, AresClientCandidate } from '../types';
 
 interface QuickAiInvoiceBarProps {
@@ -88,6 +89,15 @@ export function QuickAiInvoiceBar({
         warehouseId: i.warehouseId,
       }));
   }, [inventory, accessibleWarehouses]);
+
+  const visibleCandidates = useMemo(() => {
+    const q = refineFilter.trim();
+    if (!q) return candidates;
+    const localMatches = candidates.filter((c) =>
+      matchesFulltextQuery([c.name, c.ico, c.dic, c.street, c.city, c.zip, c.email], q)
+    );
+    return localMatches.length > 0 ? localMatches : candidates;
+  }, [candidates, refineFilter]);
 
   const clearSelection = () => {
     setPendingDraft(null);
@@ -315,7 +325,7 @@ export function QuickAiInvoiceBar({
             </div>
           ) : (
             <div className="border border-slate-200 rounded-lg divide-y divide-slate-100 max-h-72 overflow-y-auto">
-              {candidates.map((cand) => {
+              {visibleCandidates.map((cand) => {
                 const address = [
                   cand.street,
                   [cand.zip, cand.city].filter(Boolean).join(' '),

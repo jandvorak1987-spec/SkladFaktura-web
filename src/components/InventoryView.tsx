@@ -15,6 +15,7 @@ import {
   Folder,
   FolderTree,
   GitBranch,
+  GitMerge,
   Globe,
   History,
   Layers,
@@ -57,12 +58,17 @@ const EditMovementModal = lazy(() =>
 const DeleteMovementModal = lazy(() =>
   import('./StockMovementModals').then((m) => ({ default: m.DeleteMovementModal }))
 );
+const ProductUnifyModal = lazy(() =>
+  import('./ProductUnifyModal').then((m) => ({ default: m.ProductUnifyModal }))
+);
 import { areNamesCompatible } from '../lib/bankParser';
 import {
   composeNotesWithPriceBreakdown,
+  matchesFulltextQuery,
   matchesNameQuery,
   parsePriceBreakdown,
 } from '../lib/priceBreakdown';
+import { findSimilarProductGroups } from '../lib/productUnification';
 import {
   adjustInventoryStock,
   bulkEditInventoryFields,
@@ -164,6 +170,7 @@ export function InventoryView({ onNavigate }: InventoryViewProps) {
   const [priceEditorOpen, setPriceEditorOpen] = useState(false);
   const [priceEditorTab, setPriceEditorTab] = useState<'BUILDER' | 'AI_COMMAND'>('BUILDER');
   const [nerxTargetItems, setNerxTargetItems] = useState<InventoryItem[] | null>(null);
+  const [unifyModalOpen, setUnifyModalOpen] = useState(false);
   const [editingMovement, setEditingMovement] = useState<StockMovement | null>(null);
   const [deletingMovements, setDeletingMovements] = useState<{
     movements: StockMovement[];
@@ -277,10 +284,16 @@ export function InventoryView({ onNavigate }: InventoryViewProps) {
     });
   }, [filteredItems]);
 
+  const similarProductGroupCount = useMemo(
+    () => findSimilarProductGroups(warehouseScopedItems).length,
+    [warehouseScopedItems]
+  );
+
   const filteredMovements = useMemo(() => {
     const allowed = new Set(accessibleWarehouses.map((w) => w.id));
     const knownWhIds = new Set(warehouses.map((w) => w.id));
-    const q = deferredSearch.trim().toLowerCase();
+    const whNames = new Map(warehouses.map((w) => [w.id, w.name]));
+    const q = deferredSearch.trim();
     return movements.filter((m) => {
       if (m.warehouseId && !allowed.has(m.warehouseId) && knownWhIds.has(m.warehouseId)) {
         return false;
@@ -288,12 +301,19 @@ export function InventoryView({ onNavigate }: InventoryViewProps) {
       if (selectedWarehouseId !== 'ALL' && m.warehouseId !== selectedWarehouseId) return false;
       if (!q) return true;
       const linked = m.itemId ? inventoryById.get(m.itemId) : undefined;
-      return (
-        m.itemName.toLowerCase().includes(q) ||
-        m.itemSku.toLowerCase().includes(q) ||
-        m.documentRef.toLowerCase().includes(q) ||
-        m.note.toLowerCase().includes(q) ||
-        (linked ? linked.name.toLowerCase().includes(q) : false)
+      return matchesFulltextQuery(
+        [
+          m.itemName,
+          m.itemSku,
+          m.documentRef,
+          m.note,
+          m.warehouseId ? whNames.get(m.warehouseId) : '',
+          linked?.name,
+          linked?.sku,
+          linked?.ean,
+          linked?.notes,
+        ],
+        q
       );
     });
   }, [movements, accessibleWarehouses, warehouses, selectedWarehouseId, deferredSearch, inventoryById]);
@@ -303,7 +323,7 @@ export function InventoryView({ onNavigate }: InventoryViewProps) {
     for (const mov of filteredMovements) {
       if (mov.quantityDelta <= 0) continue;
       const card = mov.itemId ? inventoryById.get(mov.itemId) : undefined;
-      if (card && !areNamesCompatible(mov.itemName, card.name)) {
+      if (card && !areNamesCompatible(mov.itemName, card.name, card.notes)) {
         pairs.push({ movement: mov, wrongCard: card });
       }
     }
@@ -739,6 +759,19 @@ export function InventoryView({ onNavigate }: InventoryViewProps) {
               >
                 <Globe className="w-4 h-4" />
                 Kategorizovat (Nerx.cz)
+              </button>
+              <button
+                type="button"
+                onClick={() => setUnifyModalOpen(true)}
+                className="inline-flex items-center gap-2 px-3.5 py-2 text-sm font-medium text-violet-800 bg-violet-50 border border-violet-200 hover:bg-violet-100 rounded-lg transition-colors whitespace-nowrap"
+              >
+                <GitMerge className="w-4 h-4" />
+                Sjednotit příchutě
+                {similarProductGroupCount > 0 && (
+                  <span className="px-1.5 py-0.5 text-[11px] font-bold bg-violet-600 text-white rounded-full leading-none tabular-nums">
+                    {similarProductGroupCount}
+                  </span>
+                )}
               </button>
               <button
                 type="button"
@@ -1545,7 +1578,7 @@ export function InventoryView({ onNavigate }: InventoryViewProps) {
                       const isReceipt = mov.quantityDelta > 0;
                       const linkedItem = mov.itemId ? inventoryById.get(mov.itemId) : undefined;
                       const isMislinked = Boolean(
-                        isReceipt && linkedItem && !areNamesCompatible(mov.itemName, linkedItem.name)
+                        isReceipt && linkedItem && !areNamesCompatible(mov.itemName, linkedItem.name, linkedItem.notes)
                       );
                       const docRefClean = (mov.documentRef || '').trim();
                       const hasArchivedFile = Boolean(
@@ -2198,6 +2231,18 @@ export function InventoryView({ onNavigate }: InventoryViewProps) {
               setDeletingMovements(null);
             }}
             onError={(msg) => notify(msg, 'error')}
+          />
+        )}
+        {unifyModalOpen && workspace && (
+          <ProductUnifyModal
+            workspace={workspace}
+            activeCompanyId={activeCompany?.id || 'company_1'}
+            items={warehouseScopedItems}
+            movements={movements}
+            warehouses={warehouses}
+            accentPrimary={palette.primary}
+            onClose={() => setUnifyModalOpen(false)}
+            onNotify={notify}
           />
         )}
       </Suspense>

@@ -119,7 +119,7 @@ export function StockInDocumentModal({
     const out: Array<{ movement: StockMovement; wrongCard: InventoryItem }> = [];
     for (const mov of docMovements) {
       const card = mov.itemId ? inventoryById.get(mov.itemId) : undefined;
-      if (card && !areNamesCompatible(mov.itemName, card.name)) {
+      if (card && !areNamesCompatible(mov.itemName, card.name, card.notes)) {
         out.push({ movement: mov, wrongCard: card });
       }
     }
@@ -509,7 +509,7 @@ export function StockInDocumentModal({
                   <tbody className="divide-y divide-slate-100">
                     {docMovements.map((mov) => {
                       const card = mov.itemId ? inventoryById.get(mov.itemId) : undefined;
-                      const isMislinked = Boolean(card && !areNamesCompatible(mov.itemName, card.name));
+                      const isMislinked = Boolean(card && !areNamesCompatible(mov.itemName, card.name, card.notes));
                       return (
                         <tr
                           key={mov.id}

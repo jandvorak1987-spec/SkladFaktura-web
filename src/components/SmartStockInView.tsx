@@ -40,6 +40,7 @@ import {
 } from '../lib/format';
 import type { LocalExtractionMethod } from '../lib/localDocumentReader';
 import { categorizeItemsViaNerx } from '../lib/nerxCategorizer';
+import { matchesFulltextQuery } from '../lib/priceBreakdown';
 
 const StockInDocumentModal = lazy(() =>
   import('./StockInDocumentModal').then((m) => ({ default: m.StockInDocumentModal }))
@@ -1025,7 +1026,7 @@ export function SmartStockInView({
         if (ms > latestMs) latestMs = ms;
         const card = m.itemId ? inventoryById.get(m.itemId) : undefined;
         if (!card) orphanCount++;
-        else if (!areNamesCompatible(m.itemName, card.name)) mislinkedCount++;
+        else if (!areNamesCompatible(m.itemName, card.name, card.notes)) mislinkedCount++;
       }
 
       const existing = byRef.get(ref);
@@ -1052,14 +1053,22 @@ export function SmartStockInView({
       }
     }
 
-    const q = deferredArchiveSearch.trim().toLowerCase();
+    const q = deferredArchiveSearch.trim();
     return Array.from(byRef.values())
       .filter((entry) => {
         if (!q) return true;
-        return (
-          entry.documentRef.toLowerCase().includes(q) ||
-          entry.supplierName.toLowerCase().includes(q) ||
-          entry.fileName.toLowerCase().includes(q)
+        const itemText = entry.archivedDoc?.items
+          ? entry.archivedDoc.items.map((it) => `${it.name} ${it.sku} ${it.ean || ''}`).join(' ')
+          : '';
+        return matchesFulltextQuery(
+          [
+            entry.documentRef,
+            entry.supplierName,
+            entry.fileName,
+            entry.archivedDoc?.supplierIco,
+            itemText,
+          ],
+          q
         );
       })
       .sort((a, b) => b.latestMs - a.latestMs);

@@ -8,6 +8,11 @@ import type {
   ParsedBankTx,
 } from '../types';
 import { round2, toIsoDate } from './format';
+import {
+  extractCanonicalFlavorProfile,
+  normalizeProductText,
+  parseInventoryProductMeta,
+} from './productUnification';
 
 export type StatementFormat = 'ABO_GPC' | 'CSV' | 'MT940' | 'CAMT053' | 'GATEWAY_CSV' | 'AVIZO';
 
@@ -801,12 +806,29 @@ export function isSyntheticSku(sku: string): boolean {
   return /^(sku|ai|imp|isdoc|poh|loc|item|pol)[-_ ]?\d{1,6}$/i.test(s);
 }
 
-export function areNamesCompatible(nameA: string, nameB: string): boolean {
+export function areNamesCompatible(nameA: string, nameB: string, notesB?: string): boolean {
   const a = normalizeMatchKey(nameA);
   const b = normalizeMatchKey(nameB);
   if (!a || !b) return false;
   if (a === b) return true;
-  return tokensEqualSet(a, b);
+  if (tokensEqualSet(a, b)) return true;
+
+  if (notesB) {
+    const metaB = parseInventoryProductMeta(notesB);
+    const normA = normalizeProductText(nameA);
+    if (metaB.aliases.some((alias) => normalizeProductText(alias) === normA)) {
+      return true;
+    }
+    const sigA = extractCanonicalFlavorProfile(nameA).strictSignature;
+    const sigB = extractCanonicalFlavorProfile(nameB, metaB.flavor || undefined).strictSignature;
+    if (sigA && sigB && sigA === sigB) return true;
+  } else {
+    const sigA = extractCanonicalFlavorProfile(nameA).strictSignature;
+    const sigB = extractCanonicalFlavorProfile(nameB).strictSignature;
+    if (sigA && sigB && sigA === sigB) return true;
+  }
+
+  return false;
 }
 
 export function generateUniqueSku(name: string, takenSkus: Set<string>): string {
@@ -847,18 +869,24 @@ export interface InventoryLookupIndex {
   byEan: Map<string, InventoryItem>;
   bySku: Map<string, InventoryItem[]>;
   byExactName: Map<string, InventoryItem>;
+  byAlias: Map<string, InventoryItem>;
   bySortedTokens: Map<string, InventoryItem>;
+  byFlavorSignature: Map<string, InventoryItem[]>;
 }
 
 /**
  * Pre-indexes warehouse inventory into O(1) Maps so matching N imported lines against M stock items
  * runs in O(N + M) instead of O(N * M) nested .find() loops.
+ * Supports EAN, real SKU, exact name, stored supplier aliases ([Aliasy: ...]), token-set, and
+ * CZ/EN canonical brand+strength+flavor unification.
  */
 export function buildInventoryLookupIndex(candidates: InventoryItem[]): InventoryLookupIndex {
   const byEan = new Map<string, InventoryItem>();
   const bySku = new Map<string, InventoryItem[]>();
   const byExactName = new Map<string, InventoryItem>();
+  const byAlias = new Map<string, InventoryItem>();
   const bySortedTokens = new Map<string, InventoryItem>();
+  const byFlavorSignature = new Map<string, InventoryItem[]>();
 
   for (const item of candidates) {
     const eanClean = (item.ean || '').replace(/\D/g, '');
@@ -885,9 +913,28 @@ export function buildInventoryLookupIndex(candidates: InventoryItem[]): Inventor
         bySortedTokens.set(tokenSig, item);
       }
     }
+
+    const meta = parseInventoryProductMeta(item.notes);
+    for (const alias of meta.aliases) {
+      const aliasKey = normalizeProductText(alias);
+      if (aliasKey.length >= 2 && !byAlias.has(aliasKey)) {
+        byAlias.set(aliasKey, item);
+      }
+      const aliasMatchKey = normalizeMatchKey(alias);
+      if (aliasMatchKey.length >= 2 && !byAlias.has(aliasMatchKey)) {
+        byAlias.set(aliasMatchKey, item);
+      }
+    }
+
+    const flavorSig = extractCanonicalFlavorProfile(item.name, meta.flavor || undefined).strictSignature;
+    if (flavorSig) {
+      const bucket = byFlavorSignature.get(flavorSig);
+      if (bucket) bucket.push(item);
+      else byFlavorSignature.set(flavorSig, [item]);
+    }
   }
 
-  return { byEan, bySku, byExactName, bySortedTokens };
+  return { byEan, bySku, byExactName, byAlias, bySortedTokens, byFlavorSignature };
 }
 
 export function findMatchingInventoryItemInIndex(
@@ -910,7 +957,7 @@ export function findMatchingInventoryItemInIndex(
       if (skuBucket) {
         for (const cand of skuBucket) {
           if (nameKey.length >= 2 && normalizeMatchKey(cand.name).length >= 2) {
-            if (areNamesCompatible(cand.name, line.name)) return cand;
+            if (areNamesCompatible(cand.name, line.name, cand.notes)) return cand;
           } else {
             return cand;
           }
@@ -923,10 +970,24 @@ export function findMatchingInventoryItemInIndex(
     const byExact = index.byExactName.get(nameKey);
     if (byExact) return byExact;
 
+    // Explicit learned supplier alias match
+    const prodNorm = normalizeProductText(line.name);
+    const byAlias = index.byAlias.get(prodNorm) || index.byAlias.get(nameKey);
+    if (byAlias) return byAlias;
+
     const tokenSig = canonicalTokenKey(nameKey);
     if (tokenSig) {
       const byTokens = index.bySortedTokens.get(tokenSig);
       if (byTokens) return byTokens;
+    }
+
+    // Canonical CZ/EN brand + strength + flavor signature match (only when unambiguous)
+    const flavorSig = extractCanonicalFlavorProfile(line.name).strictSignature;
+    if (flavorSig) {
+      const bucket = index.byFlavorSignature.get(flavorSig);
+      if (bucket && bucket.length === 1) {
+        return bucket[0];
+      }
     }
   }
 

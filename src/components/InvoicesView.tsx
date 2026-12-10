@@ -88,6 +88,7 @@ import {
   round2,
   toIsoDate,
 } from '../lib/format';
+import { matchesFulltextQuery, normalizeSearchText } from '../lib/priceBreakdown';
 import {
   INVOICE_TEMPLATES,
   type AiInvoiceDraft,
@@ -859,6 +860,8 @@ export function InvoicesView({
   const [clientCity, setClientCity] = useState('');
   const [clientZip, setClientZip] = useState('');
   const [clientEmail, setClientEmail] = useState('');
+  const [clientSuggestOpen, setClientSuggestOpen] = useState(false);
+  const [clientSuggestIndex, setClientSuggestIndex] = useState(0);
   const [saveClientOnIssue, setSaveClientOnIssue] = useState(false);
   const [savingClientInline, setSavingClientInline] = useState(false);
 
@@ -1409,7 +1412,7 @@ export function InvoicesView({
   }, [mode, documentType, nextSequentialInvoiceNumber, invoiceNumberManuallyEdited]);
 
   const filteredInvoices = useMemo(() => {
-    const q = deferredSearch.trim().toLowerCase();
+    const q = deferredSearch.trim();
     const filtered = companyInvoices.filter((inv) => {
       if (statusFilter === 'OVERDUE' && !isInvoiceOverdue(inv)) return false;
       if (
@@ -1440,11 +1443,27 @@ export function InvoicesView({
         return false;
       }
       if (!q) return true;
-      return (
-        inv.invoiceNumber.toLowerCase().includes(q) ||
-        inv.clientName.toLowerCase().includes(q) ||
-        inv.variableSymbol.toLowerCase().includes(q) ||
-        inv.clientIco.toLowerCase().includes(q)
+      const itemsText = (inv.items || [])
+        .map((it) => `${it.name || ''} ${it.sku || ''}`)
+        .join(' ');
+      return matchesFulltextQuery(
+        [
+          inv.invoiceNumber,
+          inv.variableSymbol,
+          inv.clientName,
+          inv.clientIco,
+          inv.clientDic,
+          inv.clientCity,
+          inv.clientStreet,
+          inv.clientEmail,
+          inv.note,
+          inv.introText,
+          inv.relatedInvoiceNumber,
+          inv.issueDate,
+          inv.totalWithVat,
+          itemsText,
+        ],
+        q
       );
     });
 
@@ -1749,9 +1768,115 @@ export function InvoicesView({
     effectiveDraftVatPayer,
   ]);
 
+  type ClientSuggestionEntry = {
+    key: string;
+    clientId: string;
+    name: string;
+    ico: string;
+    dic: string;
+    street: string;
+    city: string;
+    zip: string;
+    email: string;
+    source: 'SAVED' | 'INVOICE';
+  };
+
+  const clientAutocompletePool = useMemo<ClientSuggestionEntry[]>(() => {
+    const list: ClientSuggestionEntry[] = [];
+    const seenIco = new Set<string>();
+    const seenName = new Set<string>();
+
+    for (const c of clients) {
+      const cleanName = (c.name || '').trim();
+      if (!cleanName) continue;
+      const cleanIco = (c.ico || '').replace(/\D/g, '');
+      const nameKey = normalizeSearchText(cleanName);
+      if (cleanIco.length >= 6) seenIco.add(cleanIco);
+      if (nameKey) seenName.add(nameKey);
+      list.push({
+        key: `saved:${c.id}`,
+        clientId: c.id,
+        name: cleanName,
+        ico: c.ico || '',
+        dic: c.dic || '',
+        street: c.street || '',
+        city: c.city || '',
+        zip: c.zip || '',
+        email: c.email || '',
+        source: 'SAVED',
+      });
+    }
+
+    for (const inv of invoices) {
+      if (inv.documentType === 'SIMPLIFIED') continue;
+      const cleanName = (inv.clientName || '').trim();
+      if (!cleanName || /^kone[čc]n[ýy]\s+z[áa]kazn[íi]k/i.test(cleanName)) continue;
+      const cleanIco = (inv.clientIco || '').replace(/\D/g, '');
+      const nameKey = normalizeSearchText(cleanName);
+      if ((cleanIco.length >= 6 && seenIco.has(cleanIco)) || (nameKey && seenName.has(nameKey))) {
+        continue;
+      }
+      if (cleanIco.length >= 6) seenIco.add(cleanIco);
+      if (nameKey) seenName.add(nameKey);
+      list.push({
+        key: `inv:${inv.id}`,
+        clientId: '',
+        name: cleanName,
+        ico: inv.clientIco || '',
+        dic: inv.clientDic || '',
+        street: inv.clientStreet || '',
+        city: inv.clientCity || '',
+        zip: inv.clientZip || '',
+        email: inv.clientEmail || '',
+        source: 'INVOICE',
+      });
+    }
+
+    return list;
+  }, [clients, invoices]);
+
+  const clientSuggestions = useMemo(() => {
+    const q = clientName.trim();
+    if (!q) return clientAutocompletePool.slice(0, 8);
+    const normQ = normalizeSearchText(q);
+    return clientAutocompletePool
+      .filter((entry) =>
+        matchesFulltextQuery(
+          [entry.name, entry.ico, entry.dic, entry.city, entry.street, entry.email],
+          q
+        )
+      )
+      .sort((a, b) => {
+        const aName = normalizeSearchText(a.name);
+        const bName = normalizeSearchText(b.name);
+        const aStarts = aName.startsWith(normQ) ? 1 : 0;
+        const bStarts = bName.startsWith(normQ) ? 1 : 0;
+        if (bStarts !== aStarts) return bStarts - aStarts;
+        if (a.source !== b.source) return a.source === 'SAVED' ? -1 : 1;
+        return a.name.localeCompare(b.name, 'cs');
+      })
+      .slice(0, 8);
+  }, [clientAutocompletePool, clientName]);
+
+  const applyClientSuggestion = (entry: ClientSuggestionEntry) => {
+    setClientId(entry.clientId);
+    setClientName(entry.name);
+    setClientIco(entry.ico);
+    setClientDic(entry.dic);
+    setClientStreet(entry.street);
+    setClientCity(entry.city);
+    setClientZip(entry.zip);
+    setClientEmail(entry.email);
+    setClientVatResult(null);
+    setSaveClientOnIssue(false);
+    setClientSuggestOpen(false);
+    setClientSuggestIndex(0);
+  };
+
   const handleSelectClient = (id: string) => {
     setClientId(id);
     setSaveClientOnIssue(false);
+    setClientSuggestOpen(false);
     const c = clients.find((x) => x.id === id);
     if (!c) return;
     setClientName(c.name);
@@ -3012,7 +3137,7 @@ export function InvoicesView({
                 </button>
               </div>
 
-              <div className="col-span-2">
+              <div className="col-span-2 relative">
                 <label className="block text-xs font-medium text-slate-700 mb-1">
                   {documentType === 'SIMPLIFIED'
                     ? 'Název odběratele (u prodejky volitelné)'
@@ -3021,13 +3146,96 @@ export function InvoicesView({
                 <input
                   type="text"
                   required={documentType !== 'SIMPLIFIED'}
+                  autoComplete="off"
                   value={clientName}
-                  onChange={(e) => setClientName(e.target.value)}
+                  onFocus={() => {
+                    if (clientAutocompletePool.length > 0) {
+                      setClientSuggestOpen(true);
+                      setClientSuggestIndex(0);
+                    }
+                  }}
+                  onBlur={() => {
+                    window.setTimeout(() => setClientSuggestOpen(false), 150);
+                  }}
+                  onChange={(e) => {
+                    setClientName(e.target.value);
+                    setClientId('');
+                    setClientSuggestOpen(true);
+                    setClientSuggestIndex(0);
+                  }}
+                  onKeyDown={(e) => {
+                    if (!clientSuggestOpen || clientSuggestions.length === 0) return;
+                    if (e.key === 'ArrowDown') {
+                      e.preventDefault();
+                      setClientSuggestIndex((i) => (i + 1) % clientSuggestions.length);
+                    } else if (e.key === 'ArrowUp') {
+                      e.preventDefault();
+                      setClientSuggestIndex(
+                        (i) => (i - 1 + clientSuggestions.length) % clientSuggestions.length
+                      );
+                    } else if (e.key === 'Enter' && clientName.trim().length > 0) {
+                      const picked = clientSuggestions[clientSuggestIndex];
+                      if (picked && normalizeSearchText(picked.name) !== normalizeSearchText(clientName)) {
+                        e.preventDefault();
+                        applyClientSuggestion(picked);
+                      }
+                    } else if (e.key === 'Escape') {
+                      setClientSuggestOpen(false);
+                    }
+                  }}
                   placeholder={
-                    documentType === 'SIMPLIFIED' ? 'Konečný zákazník (Prodejka)' : ''
+                    documentType === 'SIMPLIFIED'
+                      ? 'Konečný zákazník (Prodejka)'
+                      : 'Začněte psát název, IČO nebo město…'
                   }
-                  className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
+                  className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-slate-400"
                 />
+
+                {clientSuggestOpen && clientSuggestions.length > 0 && (
+                  <div className="absolute left-0 right-0 top-full mt-1 z-30 bg-white border border-slate-200 rounded-lg shadow-lg overflow-hidden max-h-64 overflow-y-auto divide-y divide-slate-100">
+                    {clientSuggestions.map((entry, idx) => {
+                      const active = idx === clientSuggestIndex;
+                      return (
+                        <button
+                          key={entry.key}
+                          type="button"
+                          onMouseDown={(e) => {
+                            e.preventDefault();
+                            applyClientSuggestion(entry);
+                          }}
+                          onMouseEnter={() => setClientSuggestIndex(idx)}
+                          className={`w-full px-3 py-2 text-left transition-colors flex items-center justify-between gap-2 ${
+                            active ? 'bg-slate-100' : 'hover:bg-slate-50'
+                          }`}
+                        >
+                          <div className="min-w-0">
+                            <p className="text-sm font-medium text-slate-900 truncate">
+                              {entry.name}
+                            </p>
+                            <p className="text-[11px] text-slate-500 truncate tabular-nums">
+                              {[
+                                entry.ico ? `IČO ${entry.ico}` : '',
+                                entry.city,
+                                entry.email,
+                              ]
+                                .filter(Boolean)
+                                .join(' · ') || 'Bez dalších údajů'}
+                            </p>
+                          </div>
+                          <span
+                            className={`shrink-0 text-[10px] font-medium px-1.5 py-0.5 rounded ${
+                              entry.source === 'SAVED'
+                                ? 'bg-emerald-50 text-emerald-700'
+                                : 'bg-slate-100 text-slate-600'
+                            }`}
+                          >
+                            {entry.source === 'SAVED' ? 'Uložený' : 'Z faktury'}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
 
               <div>
@@ -3786,7 +3994,7 @@ export function InvoicesView({
               type="text"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="Hledat číslo, klienta, VS, IČO…"
+              placeholder="Fulltext: číslo, klient, IČO, položka, poznámka…"
               className="w-full pl-9 pr-3 py-1.5 text-sm bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-slate-400"
             />
           </div>

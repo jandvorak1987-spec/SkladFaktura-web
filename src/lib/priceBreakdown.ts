@@ -77,16 +77,19 @@ export function normalizeSearchText(str: string): string {
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
     .toLowerCase()
+    .replace(/[-_./\\,;:()[\]{}|]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 }
 
 /**
- * Matches an inventory item against one or more comma/semicolon/newline-separated phrases.
- * Example: "elfliq, venix nex" matches any item containing "elfliq" OR containing both "venix" AND "nex".
+ * Universal diacritics-insensitive multi-word fulltext search across any list of fields.
+ * - Supports multiple tokens in any order (AND): "novak 2026" matches "Jan Novák" + "20260167".
+ * - Supports comma/semicolon/newline-separated alternative phrases (OR): "elfliq, venix nex".
+ * - Tolerates glued vs spaced numeric units ("20mg" matches "20 mg" and vice versa).
  */
-export function matchesNameQuery(
-  item: Pick<InventoryItem, 'name' | 'sku' | 'ean' | 'category' | 'supplierName'>,
+export function matchesFulltextQuery(
+  fields: Array<string | number | null | undefined>,
   rawQuery: string
 ): boolean {
   const trimmed = (rawQuery || '').trim();
@@ -99,14 +102,44 @@ export function matchesNameQuery(
 
   if (phrases.length === 0) return true;
 
-  const haystack = normalizeSearchText(
-    `${item.name} ${item.sku} ${item.ean} ${item.category} ${item.supplierName}`
-  );
+  const rawJoined = fields
+    .filter((f) => f !== null && f !== undefined && f !== '')
+    .map((f) => String(f))
+    .join(' ');
+
+  const haystack = normalizeSearchText(rawJoined);
+  if (!haystack) return false;
+  const compactHaystack = haystack.replace(/(\d)\s+([a-z])/g, '$1$2');
 
   return phrases.some((phrase) => {
     const tokens = phrase.split(' ').filter(Boolean);
-    return tokens.every((tok) => haystack.includes(tok));
+    return tokens.every((tok) => {
+      if (haystack.includes(tok)) return true;
+      const compactTok = tok.replace(/(\d)\s+([a-z])/g, '$1$2');
+      if (compactHaystack.includes(compactTok)) return true;
+      // Also allow "20mg" query token to match "20 mg" in haystack
+      const spacedTok = tok.replace(/^(\d+)([a-z]+)$/, '$1 $2');
+      if (spacedTok !== tok && haystack.includes(spacedTok)) return true;
+      return false;
+    });
   });
+}
+
+/**
+ * Matches an inventory item against one or more comma/semicolon/newline-separated fulltext phrases
+ * across name, SKU, EAN, category, supplier, unit, and notes (including stored flavor & supplier aliases).
+ */
+export function matchesNameQuery(
+  item: Pick<InventoryItem, 'name' | 'sku' | 'ean' | 'category' | 'supplierName'> & {
+    notes?: string;
+    unit?: string;
+  },
+  rawQuery: string
+): boolean {
+  return matchesFulltextQuery(
+    [item.name, item.sku, item.ean, item.category, item.supplierName, item.notes, item.unit],
+    rawQuery
+  );
 }
 
 /**

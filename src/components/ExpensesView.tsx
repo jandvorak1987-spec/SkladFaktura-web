@@ -47,6 +47,7 @@ import {
   type SaveExpenseInput,
 } from '../lib/expenseService';
 import { formatCzk, formatDateCz, getCompanyPalette, round2, toIsoDate } from '../lib/format';
+import { matchesFulltextQuery } from '../lib/priceBreakdown';
 import { buildZipBlob, downloadBlob, type ZipEntryInput } from '../lib/zipBuilder';
 import type {
   Expense,
@@ -237,19 +238,29 @@ export function ExpensesView({ initialFiles, onConsumeInitialFiles }: ExpensesVi
   );
 
   const filtered = useMemo(() => {
-    const q = deferredSearch.trim().toLowerCase();
+    const q = deferredSearch.trim();
     return companyExpenses.filter((e) => {
       if (statusFilter === 'UNPAID' && e.status !== 'UNPAID') return false;
       if (statusFilter === 'PAID' && e.status !== 'PAID') return false;
       if (statusFilter === 'OVERDUE' && !isExpenseOverdue(e)) return false;
       if (categoryFilter !== 'ALL' && e.category !== categoryFilter) return false;
       if (!q) return true;
-      return (
-        e.supplierName.toLowerCase().includes(q) ||
-        e.documentNumber.toLowerCase().includes(q) ||
-        e.variableSymbol.toLowerCase().includes(q) ||
-        e.supplierIco.toLowerCase().includes(q) ||
-        e.description.toLowerCase().includes(q)
+      return matchesFulltextQuery(
+        [
+          e.supplierName,
+          e.documentNumber,
+          e.variableSymbol,
+          e.supplierIco,
+          e.supplierDic,
+          e.description,
+          e.note,
+          e.sourceFileName,
+          e.issueDate,
+          e.totalWithVat,
+          getExpenseCategoryLabel(e.category),
+          getExpenseDocTypeLabel(e.documentType),
+        ],
+        q
       );
     });
   }, [companyExpenses, deferredSearch, statusFilter, categoryFilter]);
