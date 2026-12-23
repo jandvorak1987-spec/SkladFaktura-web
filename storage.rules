@@ -17,9 +17,9 @@ service firebase.storage {
       return request.auth != null;
     }
 
+    // Honza 23. 12. 2026 rozhodl: ověřený e-mail se nevyžaduje, stačí členství.
     function hasVerifiedEmail() {
       return isSignedIn()
-        && request.auth.token.email_verified == true
         && request.auth.token.email is string
         && request.auth.token.email.size() >= 3
         && request.auth.token.email.size() <= 160;
