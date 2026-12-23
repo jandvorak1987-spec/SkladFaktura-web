@@ -1,7 +1,7 @@
 rules_version = '2';
 
 // Bezpečnostní pravidla pro Firebase Cloud Storage – SkladFaktura (balíček 5b)
-// UPOZORNĚNÍ (návrh k revizi, NENASAZOVAT bez kontroly):
+// Členství se ověřuje přes zrcadlo v (default) DB (workspaceMirror.ts).
 // Firebase Storage Security Rules podporují u cross-service volání firestore.get()
 // a firestore.exists() POUZE výchozí databázi `(default)`.
 // Aplikace SkladFaktura aktuálně používá pojmenovanou Firestore databázi:
