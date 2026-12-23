@@ -67,6 +67,20 @@ service firebase.storage {
         );
     }
 
+    // Výpis příloh (záloha/migrace) – list na úrovni složek
+    match /workspaces/{workspaceId}/expense-attachments {
+      allow list: if isWorkspaceMember(workspaceId);
+    }
+    match /workspaces/{workspaceId}/expense-attachments/{expenseId} {
+      allow list: if isValidId(expenseId) && isWorkspaceMember(workspaceId);
+    }
+    match /workspaces/{workspaceId}/stockin-documents {
+      allow list: if isWorkspaceMember(workspaceId);
+    }
+    match /workspaces/{workspaceId}/stockin-documents/{docId} {
+      allow list: if isValidId(docId) && isWorkspaceMember(workspaceId);
+    }
+
     // Přílohy nákladových dokladů
     match /workspaces/{workspaceId}/expense-attachments/{expenseId}/{fileName} {
       allow read: if isValidId(workspaceId)
