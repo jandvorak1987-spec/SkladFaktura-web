@@ -43,6 +43,7 @@ export function ExpenseAttachmentModal({
   const [migrationResult, setMigrationResult] = useState<AttachmentMigrationResult | null>(null);
   const [migrationError, setMigrationError] = useState<string | null>(null);
   const [syncedKeys, setSyncedKeys] = useState<Set<string>>(() => new Set());
+  const [confirmDelete, setConfirmDelete] = useState(false);
   const replaceInputRef = useRef<HTMLInputElement | null>(null);
 
   const lowerName = (attachment?.fileName || '').toLowerCase();
@@ -207,19 +208,34 @@ export function ExpenseAttachmentModal({
                 </button>
               </>
             )}
-            {!readOnly && onDelete && (
+            {!readOnly && onDelete && !confirmDelete && (
               <button
                 type="button"
-                onClick={() => {
-                  if (window.confirm('Opravdu odebrat přílohu? Smaže se z tohoto prohlížeče i ze sdíleného cloudu.')) {
-                    onDelete();
-                  }
-                }}
+                onClick={() => setConfirmDelete(true)}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-red-700 bg-white border border-red-200 hover:bg-red-50 rounded-lg"
               >
                 <Trash2 className="w-3.5 h-3.5" />
                 Odebrat přílohu
               </button>
+            )}
+            {!readOnly && onDelete && confirmDelete && (
+              <>
+                <span className="text-xs text-red-700">Smazat i z cloudu?</span>
+                <button
+                  type="button"
+                  onClick={() => { setConfirmDelete(false); onDelete(); }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-red-600 hover:bg-red-700 rounded-lg"
+                >
+                  Ano, odebrat
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmDelete(false)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg"
+                >
+                  Zrušit
+                </button>
+              </>
             )}
             <button
               type="button"
