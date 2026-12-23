@@ -2450,6 +2450,16 @@ export function ExpensesView({ initialFiles, onConsumeInitialFiles }: ExpensesVi
             void handleAttachFileToExpense(target, file);
           }
         }}
+        onDelete={() => {
+          if (!previewAttachment) return;
+          const expenseId = previewAttachment.expenseId;
+          void (async () => {
+            await deleteExpenseAttachment(expenseId);
+            setPreviewAttachment(null);
+            setAttachmentTick((t) => t + 1);
+            notify('Příloha byla odebrána.', 'info');
+          })();
+        }}
       />
 
       {/* Modal: Bulk Edit Expenses */}

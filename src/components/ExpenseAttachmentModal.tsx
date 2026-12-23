@@ -9,6 +9,7 @@ import {
   FileText,
   Loader2,
   Paperclip,
+  Trash2,
   X,
 } from 'lucide-react';
 import {
@@ -24,6 +25,7 @@ interface ExpenseAttachmentModalProps {
   attachment: ArchivedExpenseAttachment | null;
   onClose: () => void;
   onReplaceFile?: (file: File) => void;
+  onDelete?: () => void;
   readOnly?: boolean;
 }
 
@@ -31,6 +33,7 @@ export function ExpenseAttachmentModal({
   attachment,
   onClose,
   onReplaceFile,
+  onDelete,
   readOnly = false,
 }: ExpenseAttachmentModalProps) {
   const [blobUrl, setBlobUrl] = useState<string | null>(null);
@@ -203,6 +206,20 @@ export function ExpenseAttachmentModal({
                   Nahradit
                 </button>
               </>
+            )}
+            {!readOnly && onDelete && (
+              <button
+                type="button"
+                onClick={() => {
+                  if (window.confirm('Opravdu odebrat přílohu? Smaže se z tohoto prohlížeče i ze sdíleného cloudu.')) {
+                    onDelete();
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-red-700 bg-white border border-red-200 hover:bg-red-50 rounded-lg"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                Odebrat přílohu
+              </button>
             )}
             <button
               type="button"
