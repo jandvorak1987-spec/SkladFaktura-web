@@ -38,7 +38,6 @@ import {
   Search,
   ShieldCheck,
   Trash2,
-  TrendingUp,
   Undo2,
   UserPlus,
   X,
@@ -69,7 +68,6 @@ import {
   buildCzechSpdQr,
   calculateInvoiceTotals,
   compareInvoicesByNumber,
-  computeInvoiceProfitStats,
   computeNextSequentialInvoiceNumber,
   czechAccountToIban,
   daysUntilDue,
@@ -901,17 +899,6 @@ export function InvoicesView({
     [invoices, selectedInvoiceId]
   );
 
-  const inventoryLookups = useMemo(() => {
-    const byId = new Map(inventory.map((i) => [i.id, i]));
-    const bySku = new Map<string, (typeof inventory)[number]>();
-    const byName = new Map<string, (typeof inventory)[number]>();
-    for (const item of inventory) {
-      if (item.sku.trim()) bySku.set(item.sku.trim().toLowerCase(), item);
-      if (item.name.trim()) byName.set(item.name.trim().toLowerCase(), item);
-    }
-    return { byId, bySku, byName };
-  }, [inventory]);
-
   const nextSequentialInvoiceNumber = useMemo(
     () =>
       activeCompany
@@ -1638,16 +1625,6 @@ export function InvoicesView({
     () => calculateInvoiceTotals(items, effectiveDraftVatPayer),
     [items, effectiveDraftVatPayer]
   );
-
-  const draftProfitStats = useMemo(() => {
-    const fxVal = currency === 'CZK' ? 1 : Number(exchangeRate.replace(',', '.')) || 1;
-    return computeInvoiceProfitStats(
-      { items, currency, exchangeRate: fxVal, documentType },
-      inventoryLookups.byId,
-      inventoryLookups.bySku,
-      inventoryLookups.byName
-    );
-  }, [items, currency, exchangeRate, documentType, inventoryLookups]);
 
   const draftPreviewInvoice = useMemo<Invoice>(() => {
     const fxVal = currency === 'CZK' ? 1 : Number(exchangeRate.replace(',', '.')) || 1;
@@ -2609,75 +2586,6 @@ export function InvoicesView({
           );
         })()}
 
-        {/* Screen-only real profit & margin banner on invoice detail */}
-        {(() => {
-          if (selectedInvoice.status === 'CANCELLED' || selDocType === 'QUOTE') return null;
-          const profitStats = computeInvoiceProfitStats(
-            selectedInvoice,
-            inventoryLookups.byId,
-            inventoryLookups.bySku,
-            inventoryLookups.byName
-          );
-          if (profitStats.matchedLinesCount === 0) return null;
-          const isLoss = profitStats.profitCzk < 0 || profitStats.hasBelowCostItems;
-          return (
-            <div
-              className={`no-print rounded-xl border p-4 flex flex-wrap items-center justify-between gap-4 text-xs ${
-                isLoss
-                  ? 'bg-red-50 border-red-200 text-red-950'
-                  : 'bg-emerald-50/60 border-emerald-200 text-emerald-950'
-              }`}
-            >
-              <div className="flex items-center gap-2.5">
-                {isLoss ? (
-                  <AlertTriangle className="w-4 h-4 text-red-600 shrink-0" />
-                ) : (
-                  <TrendingUp className="w-4 h-4 text-emerald-700 shrink-0" />
-                )}
-                <div>
-                  <p className="font-semibold">
-                    Ekonomika dokladu (interní přehled — netiskne se na PDF)
-                  </p>
-                  <p className="opacity-80 mt-0.5">
-                    Spárováno {profitStats.matchedLinesCount} z {profitStats.totalLinesCount} položek se skladem
-                    {profitStats.hasBelowCostItems &&
-                      ` · Pozor: ${profitStats.belowCostLinesCount} položek je pod nákupní cenou!`}
-                  </p>
-                </div>
-              </div>
-              <div className="flex flex-wrap items-center gap-5 tabular-nums">
-                <div>
-                  <span className="text-[11px] opacity-70 block">Obrat bez DPH</span>
-                  <span className="font-semibold">{formatCzk(profitStats.revenueNetCzk)}</span>
-                </div>
-                <div>
-                  <span className="text-[11px] opacity-70 block">Nákupní náklady</span>
-                  <span className="font-semibold">{formatCzk(profitStats.costCzk)}</span>
-                </div>
-                <div>
-                  <span className="text-[11px] opacity-70 block">Reálný zisk</span>
-                  <span
-                    className={`font-bold ${profitStats.profitCzk < 0 ? 'text-red-700' : 'text-emerald-700'}`}
-                  >
-                    {profitStats.profitCzk >= 0 ? '+' : ''}
-                    {formatCzk(profitStats.profitCzk)}
-                  </span>
-                </div>
-                <div>
-                  <span className="text-[11px] opacity-70 block">Marže</span>
-                  <span
-                    className={`font-bold ${
-                      (profitStats.marginPercent ?? 0) < 0 ? 'text-red-700' : 'text-emerald-700'
-                    }`}
-                  >
-                    {profitStats.marginPercent !== null ? `${profitStats.marginPercent.toFixed(1)} %` : '—'}
-                  </span>
-                </div>
-              </div>
-            </div>
-          );
-        })()}
-
         <InvoiceDocumentPreview
           invoice={selectedInvoice}
           company={activeCompany}
@@ -3533,11 +3441,8 @@ export function InvoicesView({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {items.map((line, idx) => {
-                  const lineProfit = draftProfitStats.lineDetails[idx];
-                  const isBelowCost = Boolean(lineProfit?.isBelowCost);
-                  return (
-                    <tr key={idx} className={isBelowCost ? 'bg-red-50/70' : ''}>
+                {items.map((line, idx) => (
+                    <tr key={idx}>
                       <td className="py-2 pr-2 min-w-[200px]">
                         <input
                           type="text"
@@ -3547,27 +3452,13 @@ export function InvoicesView({
                           placeholder="Název zboží nebo služby"
                           className="w-full px-2.5 py-1.5 text-sm border border-slate-200 rounded-md bg-white"
                         />
-                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 mt-0.5">
-                          {line.inventoryItemId && (
+                        {line.inventoryItemId && (
+                          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 mt-0.5">
                             <span className="text-[11px] text-emerald-700">
                               Sklad ({line.sku})
                             </span>
-                          )}
-                          {lineProfit && lineProfit.purchaseUnitPriceCzk !== null && (
-                            <span
-                              className={`text-[11px] tabular-nums ${
-                                isBelowCost
-                                  ? 'text-red-700 font-semibold'
-                                  : 'text-slate-500'
-                              }`}
-                            >
-                              {isBelowCost ? '⚠ Pod nákupní cenou! ' : ''}
-                              Nákup {formatCzk(lineProfit.purchaseUnitPriceCzk)}
-                              {lineProfit.marginPercent !== null &&
-                                ` · Marže ${lineProfit.marginPercent.toFixed(1)} %`}
-                            </span>
-                          )}
-                        </div>
+                          </div>
+                        )}
                       </td>
                       <td className="py-2 px-2">
                         <QtyInput
@@ -3592,9 +3483,7 @@ export function InvoicesView({
                           onValueChange={(cleaned) =>
                             updateLine(idx, { unitPrice: parseQtyNumber(cleaned) })
                           }
-                          className={`w-28 px-2 py-1.5 text-sm text-right border rounded-md tabular-nums bg-white ${
-                            isBelowCost ? 'border-red-400 text-red-700 font-semibold' : 'border-slate-200'
-                          }`}
+                          className="w-28 px-2 py-1.5 text-sm text-right border border-slate-200 rounded-md tabular-nums bg-white"
                         />
                       </td>
                       <td className="py-2 px-2">
@@ -3638,8 +3527,7 @@ export function InvoicesView({
                         </button>
                       </td>
                     </tr>
-                  );
-                })}
+                ))}
               </tbody>
             </table>
           </div>
@@ -3668,24 +3556,6 @@ export function InvoicesView({
             </div>
           )}
 
-          {draftProfitStats.hasBelowCostItems && (
-            <div className="bg-amber-50 border border-amber-300 rounded-lg p-3 flex items-start gap-2.5 text-xs text-amber-950">
-              <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
-              <div>
-                <p className="font-semibold">
-                  Pozor: {draftProfitStats.belowCostLinesCount}{' '}
-                  {draftProfitStats.belowCostLinesCount === 1
-                    ? 'položka je'
-                    : 'položky jsou'}{' '}
-                  prodávány pod nákupní cenou!
-                </p>
-                <p className="text-amber-800 mt-0.5">
-                  Zkontrolujte červeně označené řádky výše nebo případnou slevu před vystavením dokladu.
-                </p>
-              </div>
-            </div>
-          )}
-
           <div className="pt-4 border-t border-slate-100 flex flex-col sm:flex-row justify-between gap-4">
             <div className="flex-1 max-w-md space-y-3">
               <div>
@@ -3700,27 +3570,6 @@ export function InvoicesView({
                   className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
                 />
               </div>
-
-              {draftProfitStats.matchedLinesCount > 0 && documentType !== 'QUOTE' && (
-                <div
-                  className={`rounded-lg border px-3.5 py-2.5 text-xs tabular-nums flex flex-wrap items-center justify-between gap-2 ${
-                    draftProfitStats.profitCzk < 0 || draftProfitStats.hasBelowCostItems
-                      ? 'bg-red-50 border-red-200 text-red-900'
-                      : 'bg-emerald-50/70 border-emerald-200 text-emerald-950'
-                  }`}
-                >
-                  <span className="font-medium flex items-center gap-1.5">
-                    <TrendingUp className="w-3.5 h-3.5" />
-                    Reálný zisk dokladu (interní):
-                  </span>
-                  <span className="font-bold">
-                    {draftProfitStats.profitCzk >= 0 ? '+' : ''}
-                    {formatCzk(draftProfitStats.profitCzk)}{' '}
-                    {draftProfitStats.marginPercent !== null &&
-                      `(${draftProfitStats.marginPercent.toFixed(1)} % marže)`}
-                  </span>
-                </div>
-              )}
             </div>
 
             <div className="sm:w-80 space-y-1 text-sm tabular-nums">
@@ -4184,15 +4033,6 @@ export function InvoicesView({
                     inv.status !== 'CANCELLED';
                   const isRowRecurring =
                     Boolean(inv.recurringInterval) && inv.recurringInterval !== 'NONE';
-                  const rowProfit =
-                    inv.status !== 'CANCELLED' && rowDocType !== 'QUOTE'
-                      ? computeInvoiceProfitStats(
-                          inv,
-                          inventoryLookups.byId,
-                          inventoryLookups.bySku,
-                          inventoryLookups.byName
-                        )
-                      : null;
                   const isSelected = selectedBulkIds.has(inv.id);
                   return (
                     <tr
@@ -4271,21 +4111,6 @@ export function InvoicesView({
                         }`}
                       >
                         <p>{formatCzk((isRowCredit ? -1 : 1) * inv.totalWithVat, inv.currency)}</p>
-                        {rowProfit && rowProfit.matchedLinesCount > 0 && (
-                          <p
-                            className={`text-[11px] font-medium mt-0.5 ${
-                              rowProfit.hasBelowCostItems || rowProfit.profitCzk < 0
-                                ? 'text-red-600'
-                                : 'text-emerald-700'
-                            }`}
-                          >
-                            {rowProfit.hasBelowCostItems && '⚠ '}
-                            Zisk {rowProfit.profitCzk >= 0 ? '+' : ''}
-                            {formatCzk(rowProfit.profitCzk)}
-                            {rowProfit.marginPercent !== null &&
-                              ` · ${rowProfit.marginPercent.toFixed(0)} %`}
-                          </p>
-                        )}
                       </td>
                       <td className="py-3 px-4 text-xs font-medium whitespace-nowrap">
                         {inv.status === 'PAID' ? (

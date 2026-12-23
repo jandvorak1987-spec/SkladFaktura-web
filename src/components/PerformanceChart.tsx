@@ -434,7 +434,7 @@ export function PerformanceChart({
                 x2={chartWidth - padRight}
                 y1={y}
                 y2={y}
-                stroke="#E2E8F0"
+                className="stroke-slate-200 dark:stroke-slate-800"
                 strokeWidth="1"
                 strokeDasharray={ratio === 0 ? undefined : '3 3'}
               />
@@ -488,7 +488,7 @@ export function PerformanceChart({
                       cy={valueToY(b.incomeCzk)}
                       r={isHovered ? 5 : 3.2}
                       fill="#059669"
-                      stroke="#FFFFFF"
+                      className="stroke-white dark:stroke-slate-900"
                       strokeWidth="1.5"
                     />
                     <circle
@@ -496,7 +496,7 @@ export function PerformanceChart({
                       cy={valueToY(b.expenseCzk)}
                       r={isHovered ? 5 : 3.2}
                       fill="#E11D48"
-                      stroke="#FFFFFF"
+                      className="stroke-white dark:stroke-slate-900"
                       strokeWidth="1.5"
                     />
                     {vatPayer && (
@@ -505,7 +505,7 @@ export function PerformanceChart({
                         cy={valueToY(Math.max(0, b.vatDueEstimateCzk))}
                         r={isHovered ? 4.5 : 2.8}
                         fill="#7C3AED"
-                        stroke="#FFFFFF"
+                        className="stroke-white dark:stroke-slate-900"
                         strokeWidth="1.5"
                       />
                     )}
@@ -592,8 +592,8 @@ export function PerformanceChart({
                     y={padTop}
                     width={slotW}
                     height={plotH}
-                    fill="#0F172A"
-                    opacity={0.04}
+                    className="fill-slate-900 dark:fill-slate-100"
+                    opacity={0.05}
                   />
                 )}
                 <rect

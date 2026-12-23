@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
 
 @theme {
   --font-display: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
@@ -11,6 +12,11 @@
     font-family: var(--font-sans);
     color: #0f172a;
     background-color: #f8fafc;
+  }
+
+  html.dark body {
+    color: #f1f5f9;
+    background-color: #090d16;
   }
 
   h1, h2, h3, h4 {
@@ -35,6 +41,326 @@ input[type='number'] {
   appearance: textfield;
 }
 
+/* =====================================================================
+   DARK MODE PALETTE
+   Scoped to exclude .print-invoice so A4 invoice preview/print stays
+   pure white paper with crisp dark ink.
+   ===================================================================== */
+html.dark {
+  color-scheme: dark;
+}
+
+@layer utilities {
+  /* Core surfaces */
+  html.dark .bg-white:not(.print-invoice):not(.print-invoice *) {
+    background-color: #0f172a;
+  }
+  html.dark .bg-white\/80:not(.print-invoice):not(.print-invoice *) {
+    background-color: rgba(15, 23, 42, 0.85);
+  }
+  html.dark .bg-slate-50:not(.print-invoice):not(.print-invoice *) {
+    background-color: #131b2e;
+  }
+  html.dark > body > #root > div.bg-slate-50,
+  html.dark body.bg-slate-50 {
+    background-color: #090d16;
+  }
+  html.dark .bg-slate-50\/80:not(.print-invoice):not(.print-invoice *),
+  html.dark .bg-slate-50\/70:not(.print-invoice):not(.print-invoice *),
+  html.dark .bg-slate-50\/60:not(.print-invoice):not(.print-invoice *),
+  html.dark .bg-slate-50\/50:not(.print-invoice):not(.print-invoice *),
+  html.dark .bg-slate-50\/40:not(.print-invoice):not(.print-invoice *) {
+    background-color: rgba(19, 27, 46, 0.8);
+  }
+  html.dark .bg-slate-100:not(.print-invoice):not(.print-invoice *),
+  html.dark .bg-slate-100\/70:not(.print-invoice):not(.print-invoice *) {
+    background-color: #1e293b;
+  }
+  html.dark .bg-slate-200:not(.print-invoice):not(.print-invoice *),
+  html.dark .bg-slate-200\/70:not(.print-invoice):not(.print-invoice *) {
+    background-color: #334155;
+  }
+
+  /* Active segmented control tab pops inside dark track */
+  html.dark .bg-slate-100 .bg-white:not(.print-invoice):not(.print-invoice *) {
+    background-color: #334155;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
+  }
+
+  /* Elevated dark banners & structural containers stay dark slate */
+  html.dark div.bg-slate-900:not(.print-invoice):not(.print-invoice *),
+  html.dark tr.bg-slate-900:not(.print-invoice):not(.print-invoice *) {
+    background-color: #162033;
+    border-color: #334155;
+  }
+
+  /* Primary dark buttons invert to crisp high-contrast light slate */
+  html.dark button.bg-slate-900:not(.print-invoice):not(.print-invoice *),
+  html.dark a.bg-slate-900:not(.print-invoice):not(.print-invoice *) {
+    background-color: #e2e8f0;
+    color: #0f172a;
+    border-color: #e2e8f0;
+  }
+  html.dark button.bg-slate-900:not(.print-invoice):not(.print-invoice *):hover,
+  html.dark a.bg-slate-900:not(.print-invoice):not(.print-invoice *):hover {
+    background-color: #f8fafc;
+  }
+  html.dark button.bg-slate-900:not(.print-invoice):not(.print-invoice *) .bg-white\/20 {
+    background-color: rgba(15, 23, 42, 0.14);
+    color: #0f172a;
+  }
+  html.dark button.bg-slate-900:not(.print-invoice):not(.print-invoice *) .text-white {
+    color: #0f172a;
+  }
+  html.dark ::selection {
+    background-color: rgba(56, 189, 248, 0.3);
+    color: #f8fafc;
+  }
+
+  /* Borders & dividers */
+  html.dark .border-slate-100:not(.print-invoice):not(.print-invoice *) {
+    border-color: #1e293b;
+  }
+  html.dark .border-slate-200:not(.print-invoice):not(.print-invoice *) {
+    border-color: #253247;
+  }
+  html.dark .border-slate-300:not(.print-invoice):not(.print-invoice *) {
+    border-color: #334155;
+  }
+  html.dark .border-slate-400:not(.print-invoice):not(.print-invoice *) {
+    border-color: #475569;
+  }
+  html.dark .border-slate-900:not(.print-invoice):not(.print-invoice *):not(button.bg-slate-900) {
+    border-color: #cbd5e1;
+  }
+  html.dark .divide-slate-100:not(.print-invoice):not(.print-invoice *) > :not(:last-child) {
+    border-color: #1e293b;
+  }
+  html.dark .divide-slate-200:not(.print-invoice):not(.print-invoice *) > :not(:last-child) {
+    border-color: #253247;
+  }
+
+  /* Text hierarchy */
+  html.dark .text-slate-900:not(.print-invoice):not(.print-invoice *) {
+    color: #f1f5f9;
+  }
+  html.dark .text-slate-800:not(.print-invoice):not(.print-invoice *) {
+    color: #e2e8f0;
+  }
+  html.dark .text-slate-700:not(.print-invoice):not(.print-invoice *) {
+    color: #cbd5e1;
+  }
+  html.dark .text-slate-600:not(.print-invoice):not(.print-invoice *) {
+    color: #94a3b8;
+  }
+  html.dark .text-slate-500:not(.print-invoice):not(.print-invoice *) {
+    color: #8b9bb0;
+  }
+  html.dark .text-slate-400:not(.print-invoice):not(.print-invoice *) {
+    color: #64748b;
+  }
+  html.dark .text-slate-300:not(.print-invoice):not(.print-invoice *) {
+    color: #475569;
+  }
+  /* Keep bright subtitle text inside dark banners readable */
+  html.dark div.bg-slate-900 .text-slate-300,
+  html.dark tr.bg-slate-900 .text-slate-300 {
+    color: #cbd5e1;
+  }
+  html.dark div.bg-slate-900 .text-slate-400,
+  html.dark tr.bg-slate-900 .text-slate-400 {
+    color: #94a3b8;
+  }
+
+  /* Hover states */
+  html.dark .hover\:bg-slate-50:not(.print-invoice):not(.print-invoice *):hover {
+    background-color: #172033;
+  }
+  html.dark .hover\:bg-slate-100:not(.print-invoice):not(.print-invoice *):hover {
+    background-color: #1e293b;
+  }
+  html.dark .hover\:bg-slate-200:not(.print-invoice):not(.print-invoice *):hover {
+    background-color: #334155;
+  }
+  html.dark .hover\:text-slate-900:not(.print-invoice):not(.print-invoice *):hover {
+    color: #f8fafc;
+  }
+  html.dark .hover\:text-slate-800:not(.print-invoice):not(.print-invoice *):hover {
+    color: #f1f5f9;
+  }
+  html.dark .hover\:text-slate-700:not(.print-invoice):not(.print-invoice *):hover {
+    color: #e2e8f0;
+  }
+  html.dark .hover\:border-slate-300:not(.print-invoice):not(.print-invoice *):hover {
+    border-color: #475569;
+  }
+
+  /* Ring accents */
+  html.dark .ring-slate-900:not(.print-invoice):not(.print-invoice *) {
+    --tw-ring-color: #cbd5e1;
+  }
+
+  /* Form controls */
+  html.dark input:not([type='checkbox']):not([type='radio']):not([type='color']):not(.print-invoice *),
+  html.dark select:not(.print-invoice *),
+  html.dark textarea:not(.print-invoice *) {
+    background-color: #0b1220;
+    border-color: #334155;
+    color: #f1f5f9;
+  }
+  html.dark input:not(.print-invoice *)::placeholder,
+  html.dark textarea:not(.print-invoice *)::placeholder {
+    color: #64748b;
+  }
+  html.dark input:not([type='checkbox']):not([type='radio']):not(.print-invoice *):focus,
+  html.dark select:not(.print-invoice *):focus,
+  html.dark textarea:not(.print-invoice *):focus {
+    border-color: #64748b;
+  }
+  html.dark input[type='checkbox']:not(.print-invoice *),
+  html.dark input[type='radio']:not(.print-invoice *) {
+    accent-color: #38bdf8;
+  }
+
+  /* Semantic tinted surfaces & badges — Emerald */
+  html.dark .bg-emerald-50:not(.print-invoice):not(.print-invoice *) {
+    background-color: rgba(16, 185, 129, 0.12);
+  }
+  html.dark .bg-emerald-100:not(.print-invoice):not(.print-invoice *) {
+    background-color: rgba(16, 185, 129, 0.2);
+  }
+  html.dark .bg-emerald-200:not(.print-invoice):not(.print-invoice *) {
+    background-color: rgba(16, 185, 129, 0.28);
+  }
+  html.dark .hover\:bg-emerald-100:not(.print-invoice):not(.print-invoice *):hover,
+  html.dark .hover\:bg-emerald-200:not(.print-invoice):not(.print-invoice *):hover {
+    background-color: rgba(16, 185, 129, 0.28);
+  }
+  html.dark .border-emerald-200:not(.print-invoice):not(.print-invoice *),
+  html.dark .border-emerald-300:not(.print-invoice):not(.print-invoice *) {
+    border-color: rgba(52, 211, 153, 0.35);
+  }
+  html.dark .text-emerald-950:not(.print-invoice):not(.print-invoice *),
+  html.dark .text-emerald-900:not(.print-invoice):not(.print-invoice *),
+  html.dark .text-emerald-800:not(.print-invoice):not(.print-invoice *),
+  html.dark .text-emerald-700:not(.print-invoice):not(.print-invoice *) {
+    color: #6ee7b7;
+  }
+  html.dark .text-emerald-600:not(.print-invoice):not(.print-invoice *) {
+    color: #34d399;
+  }
+
+  /* Semantic tinted surfaces & badges — Amber */
+  html.dark .bg-amber-50:not(.print-invoice):not(.print-invoice *) {
+    background-color: rgba(245, 158, 11, 0.12);
+  }
+  html.dark .bg-amber-100:not(.print-invoice):not(.print-invoice *) {
+    background-color: rgba(245, 158, 11, 0.2);
+  }
+  html.dark .border-amber-200:not(.print-invoice):not(.print-invoice *),
+  html.dark .border-amber-300:not(.print-invoice):not(.print-invoice *) {
+    border-color: rgba(251, 191, 36, 0.35);
+  }
+  html.dark .text-amber-950:not(.print-invoice):not(.print-invoice *),
+  html.dark .text-amber-900:not(.print-invoice):not(.print-invoice *),
+  html.dark .text-amber-800:not(.print-invoice):not(.print-invoice *),
+  html.dark .text-amber-700:not(.print-invoice):not(.print-invoice *) {
+    color: #fcd34d;
+  }
+  html.dark .text-amber-600:not(.print-invoice):not(.print-invoice *) {
+    color: #fbbf24;
+  }
+
+  /* Semantic tinted surfaces & badges — Red & Rose */
+  html.dark .bg-red-50:not(.print-invoice):not(.print-invoice *),
+  html.dark .bg-rose-50:not(.print-invoice):not(.print-invoice *) {
+    background-color: rgba(239, 68, 68, 0.13);
+  }
+  html.dark .bg-red-100:not(.print-invoice):not(.print-invoice *),
+  html.dark .bg-rose-100:not(.print-invoice):not(.print-invoice *) {
+    background-color: rgba(239, 68, 68, 0.22);
+  }
+  html.dark .border-red-200:not(.print-invoice):not(.print-invoice *),
+  html.dark .border-red-300:not(.print-invoice):not(.print-invoice *),
+  html.dark .border-rose-200:not(.print-invoice):not(.print-invoice *),
+  html.dark .border-rose-300:not(.print-invoice):not(.print-invoice *) {
+    border-color: rgba(248, 113, 113, 0.38);
+  }
+  html.dark .text-red-950:not(.print-invoice):not(.print-invoice *),
+  html.dark .text-red-900:not(.print-invoice):not(.print-invoice *),
+  html.dark .text-red-800:not(.print-invoice):not(.print-invoice *),
+  html.dark .text-red-700:not(.print-invoice):not(.print-invoice *),
+  html.dark .text-rose-800:not(.print-invoice):not(.print-invoice *),
+  html.dark .text-rose-700:not(.print-invoice):not(.print-invoice *) {
+    color: #fca5a5;
+  }
+  html.dark .text-red-600:not(.print-invoice):not(.print-invoice *),
+  html.dark .text-rose-600:not(.print-invoice):not(.print-invoice *) {
+    color: #f87171;
+  }
+
+  /* Semantic tinted surfaces & badges — Indigo / Blue / Sky / Violet */
+  html.dark .bg-indigo-50:not(.print-invoice):not(.print-invoice *) {
+    background-color: rgba(99, 102, 241, 0.14);
+  }
+  html.dark .bg-indigo-100:not(.print-invoice):not(.print-invoice *) {
+    background-color: rgba(99, 102, 241, 0.22);
+  }
+  html.dark .border-indigo-200:not(.print-invoice):not(.print-invoice *) {
+    border-color: rgba(129, 140, 248, 0.35);
+  }
+  html.dark .text-indigo-900:not(.print-invoice):not(.print-invoice *),
+  html.dark .text-indigo-800:not(.print-invoice):not(.print-invoice *),
+  html.dark .text-indigo-700:not(.print-invoice):not(.print-invoice *) {
+    color: #a5b4fc;
+  }
+
+  html.dark .bg-blue-50:not(.print-invoice):not(.print-invoice *) {
+    background-color: rgba(59, 130, 246, 0.14);
+  }
+  html.dark .border-blue-200:not(.print-invoice):not(.print-invoice *) {
+    border-color: rgba(96, 165, 250, 0.35);
+  }
+  html.dark .text-blue-900:not(.print-invoice):not(.print-invoice *),
+  html.dark .text-blue-800:not(.print-invoice):not(.print-invoice *),
+  html.dark .text-blue-700:not(.print-invoice):not(.print-invoice *) {
+    color: #93c5fd;
+  }
+
+  html.dark .bg-sky-50:not(.print-invoice):not(.print-invoice *) {
+    background-color: rgba(14, 165, 233, 0.14);
+  }
+  html.dark .border-sky-200:not(.print-invoice):not(.print-invoice *) {
+    border-color: rgba(56, 189, 248, 0.35);
+  }
+  html.dark .text-sky-900:not(.print-invoice):not(.print-invoice *),
+  html.dark .text-sky-800:not(.print-invoice):not(.print-invoice *),
+  html.dark .text-sky-700:not(.print-invoice):not(.print-invoice *) {
+    color: #7dd3fc;
+  }
+
+  html.dark .bg-violet-50:not(.print-invoice):not(.print-invoice *) {
+    background-color: rgba(139, 92, 246, 0.14);
+  }
+  html.dark .border-violet-200:not(.print-invoice):not(.print-invoice *) {
+    border-color: rgba(167, 139, 250, 0.35);
+  }
+  html.dark .text-violet-900:not(.print-invoice):not(.print-invoice *),
+  html.dark .text-violet-800:not(.print-invoice):not(.print-invoice *),
+  html.dark .text-violet-700:not(.print-invoice):not(.print-invoice *) {
+    color: #c4b5fd;
+  }
+
+  /* Guarantee A4 invoice preview always looks like authentic white paper */
+  html.dark .print-invoice {
+    color-scheme: light;
+    background-color: #ffffff;
+    color: #0f172a;
+    border-color: #334155;
+    box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45);
+  }
+}
+
 /* Print Styles for Czech A4 Invoice */
 @media print {
   @page {
@@ -42,7 +368,13 @@ input[type='number'] {
     margin: 12mm;
   }
 
-  body {
+  html,
+  html.dark {
+    color-scheme: light !important;
+  }
+
+  body,
+  html.dark body {
     background: #ffffff !important;
     color: #000000 !important;
   }
@@ -64,3 +396,4 @@ input[type='number'] {
     overflow: visible !important;
   }
 }
+

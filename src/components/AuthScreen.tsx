@@ -9,11 +9,14 @@ import {
   Loader2,
   LogOut,
   Mail,
+  Moon,
   RefreshCw,
   ShieldCheck,
   Sparkles,
+  Sun,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
+import { useTheme } from '../lib/theme';
 
 type EmailAuthMode = 'LOGIN' | 'REGISTER' | 'RESET';
 
@@ -49,6 +52,7 @@ function mapFirebaseAuthError(error: unknown): string {
 
 export function EmailVerificationScreen() {
   const { user, resendVerificationEmail, refreshEmailVerification, signOutUser } = useApp();
+  const { isDark, toggleTheme } = useTheme();
   const [checking, setChecking] = useState(false);
   const [resending, setResending] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
@@ -87,7 +91,16 @@ export function EmailVerificationScreen() {
   };
 
   return (
-    <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6">
+    <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6 relative">
+      <button
+        type="button"
+        onClick={toggleTheme}
+        title={isDark ? 'Přepnout na světlý režim' : 'Přepnout na tmavý režim'}
+        aria-label={isDark ? 'Přepnout na světlý režim' : 'Přepnout na tmavý režim'}
+        className="absolute top-4 right-4 p-2 rounded-lg bg-white border border-slate-200 text-slate-600 hover:text-slate-900 hover:bg-slate-100 transition-colors"
+      >
+        {isDark ? <Sun className="w-4 h-4 text-amber-400" /> : <Moon className="w-4 h-4" />}
+      </button>
       <div className="w-full max-w-md bg-white border border-slate-200 rounded-xl p-8 space-y-5">
         <div className="w-11 h-11 rounded-lg bg-emerald-50 text-emerald-700 flex items-center justify-center">
           <Mail className="w-5 h-5" />
@@ -153,6 +166,7 @@ export function EmailVerificationScreen() {
 
 export function AuthScreen() {
   const { signInWithGoogle, signInWithEmail, registerWithEmail, sendResetPassword } = useApp();
+  const { isDark, toggleTheme } = useTheme();
   const [signingInGoogle, setSigningInGoogle] = useState(false);
 
   const [emailMode, setEmailMode] = useState<EmailAuthMode>('LOGIN');
@@ -197,7 +211,7 @@ export function AuthScreen() {
   };
 
   return (
-    <div className="min-h-screen bg-slate-50 flex flex-col lg:flex-row">
+    <div className="min-h-screen bg-slate-50 flex flex-col lg:flex-row relative">
       {/* Left column: Value proposition */}
       <div className="lg:w-7/12 bg-slate-900 text-white p-8 sm:p-12 lg:p-16 flex flex-col justify-between">
         <div>
@@ -275,7 +289,16 @@ export function AuthScreen() {
       </div>
 
       {/* Right column: Sign-in card */}
-      <div className="lg:w-5/12 flex items-center justify-center p-6 sm:p-10">
+      <div className="lg:w-5/12 flex items-center justify-center p-6 sm:p-10 relative">
+        <button
+          type="button"
+          onClick={toggleTheme}
+          title={isDark ? 'Přepnout na světlý režim' : 'Přepnout na tmavý režim'}
+          aria-label={isDark ? 'Přepnout na světlý režim' : 'Přepnout na tmavý režim'}
+          className="absolute top-4 right-4 p-2 rounded-lg bg-white border border-slate-200 text-slate-600 hover:text-slate-900 hover:bg-slate-100 transition-colors"
+        >
+          {isDark ? <Sun className="w-4 h-4 text-amber-400" /> : <Moon className="w-4 h-4" />}
+        </button>
         <div className="w-full max-w-md bg-white border border-slate-200 rounded-xl p-7 sm:p-8">
           <p className="text-xs font-medium uppercase tracking-wider text-slate-500">
             Přihlášení do sdíleného prostoru

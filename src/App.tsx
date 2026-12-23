@@ -10,11 +10,13 @@ import {
   Loader2,
   LogOut,
   Menu,
+  Moon,
   Package,
   Receipt,
   RotateCcw,
   Settings,
   Sparkles,
+  Sun,
   Users,
   X,
 } from 'lucide-react';
@@ -23,6 +25,7 @@ import { ErrorBoundary } from './components/ErrorBoundary';
 import { AuthScreen, EmailVerificationScreen } from './components/AuthScreen';
 import { syncClientsFromInvoices } from './lib/firestoreService';
 import { getCompanyPalette } from './lib/format';
+import { useTheme } from './lib/theme';
 import type { DropRouteTarget } from './components/DashboardQuickDropzone';
 import type { AiInvoiceDraft, AppSection, Client } from './types';
 
@@ -106,6 +109,7 @@ function WorkspaceShell() {
     dismissToast,
   } = useApp();
 
+  const { isDark, toggleTheme } = useTheme();
   const [section, setSection] = useState<AppSection>('dashboard');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [invoiceCreateTrigger, setInvoiceCreateTrigger] = useState(0);
@@ -383,6 +387,16 @@ function WorkspaceShell() {
                 <span className="sm:hidden">Účetní</span>
               </span>
             )}
+            <button
+              type="button"
+              onClick={toggleTheme}
+              title={isDark ? 'Přepnout na světlý režim' : 'Přepnout na tmavý režim'}
+              aria-label={isDark ? 'Přepnout na světlý režim' : 'Přepnout na tmavý režim'}
+              className="inline-flex items-center justify-center p-1.5 text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-lg transition-colors"
+            >
+              {isDark ? <Sun className="w-4 h-4 text-amber-400" /> : <Moon className="w-4 h-4" />}
+            </button>
+
             <button
               type="button"
               onClick={() => navigate('alerts')}
