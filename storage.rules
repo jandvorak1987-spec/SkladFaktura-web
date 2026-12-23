@@ -1,0 +1,115 @@
+rules_version = '2';
+
+// Bezpečnostní pravidla pro Firebase Cloud Storage – SkladFaktura (balíček 5b)
+// UPOZORNĚNÍ (návrh k revizi, NENASAZOVAT bez kontroly):
+// Firebase Storage Security Rules podporují u cross-service volání firestore.get()
+// a firestore.exists() POUZE výchozí databázi `(default)`.
+// Aplikace SkladFaktura aktuálně používá pojmenovanou Firestore databázi:
+//   ai-studio-android-skladfak-22914057-061f-49e4-b795-36f08ccd24cb
+// Před nasazením těchto pravidel je tedy nutné zajistit jednu z variant:
+//   1) Zrcadlit dokumenty /workspaces/{workspaceId} (pole memberEmails) do (default) DB, NEBO
+//   2) Přepnout ověření členství na Firebase Auth Custom Claims (bez cross-service čtení).
+
+service firebase.storage {
+  match /b/{bucket}/o {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function hasVerifiedEmail() {
+      return isSignedIn()
+        && request.auth.token.email_verified == true
+        && request.auth.token.email is string
+        && request.auth.token.email.size() >= 3
+        && request.auth.token.email.size() <= 160;
+    }
+
+    function userEmail() {
+      return request.auth.token.email.lower();
+    }
+
+    function isValidId(segment) {
+      return segment is string
+        && segment.size() >= 1
+        && segment.size() <= 128
+        && !segment.matches('.*\\.\\..*');
+    }
+
+    function isValidFileName(fileName) {
+      return fileName is string
+        && fileName.size() >= 1
+        && fileName.size() <= 120
+        && !fileName.matches('.*\\.\\..*');
+    }
+
+    // Ověření členství ve workspace přes dokument workspaces/{workspaceId} (pole memberEmails)
+    function isWorkspaceMember(workspaceId) {
+      return hasVerifiedEmail()
+        && firestore.exists(/databases/(default)/documents/workspaces/$(workspaceId))
+        && firestore.get(/databases/(default)/documents/workspaces/$(workspaceId)).data.memberEmails is list
+        && userEmail() in firestore.get(/databases/(default)/documents/workspaces/$(workspaceId)).data.memberEmails;
+    }
+
+    // Maximální velikost souboru: 25 MB
+    function isValidAttachmentSize() {
+      return request.resource != null
+        && request.resource.size > 0
+        && request.resource.size <= 25 * 1024 * 1024;
+    }
+
+    // Povolené typy: PDF, rastrové obrázky, XML / ISDOC (bez SVG kvůli riziku XSS)
+    function isAllowedAttachmentType() {
+      return request.resource != null
+        && request.resource.contentType is string
+        && request.resource.contentType.matches(
+          '^(application/pdf|image/(jpeg|jpg|png|webp|gif|bmp|heic|heif|tiff)|application/([a-z0-9.+-]+\\+)?xml|text/xml)$'
+        );
+    }
+
+    // Přílohy nákladových dokladů
+    match /workspaces/{workspaceId}/expense-attachments/{expenseId}/{fileName} {
+      allow read: if isValidId(workspaceId)
+        && isValidId(expenseId)
+        && isValidFileName(fileName)
+        && isWorkspaceMember(workspaceId);
+
+      allow create, update: if isValidId(workspaceId)
+        && isValidId(expenseId)
+        && isValidFileName(fileName)
+        && isWorkspaceMember(workspaceId)
+        && isValidAttachmentSize()
+        && isAllowedAttachmentType();
+
+      allow delete: if isValidId(workspaceId)
+        && isValidId(expenseId)
+        && isValidFileName(fileName)
+        && isWorkspaceMember(workspaceId);
+    }
+
+    // Archiv příjmových dokladů (Smart Stock-In)
+    match /workspaces/{workspaceId}/stockin-documents/{docId}/{fileName} {
+      allow read: if isValidId(workspaceId)
+        && isValidId(docId)
+        && isValidFileName(fileName)
+        && isWorkspaceMember(workspaceId);
+
+      allow create, update: if isValidId(workspaceId)
+        && isValidId(docId)
+        && isValidFileName(fileName)
+        && isWorkspaceMember(workspaceId)
+        && isValidAttachmentSize()
+        && isAllowedAttachmentType();
+
+      allow delete: if isValidId(workspaceId)
+        && isValidId(docId)
+        && isValidFileName(fileName)
+        && isWorkspaceMember(workspaceId);
+    }
+
+    // Výchozí zákaz pro všechny ostatní cesty
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}

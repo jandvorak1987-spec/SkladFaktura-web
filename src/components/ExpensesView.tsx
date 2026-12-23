@@ -28,7 +28,8 @@ import {
   deleteExpenseAttachment,
   downloadExpenseAttachment,
   formatFileSize,
-  listExpenseAttachments,
+  getExpenseAttachment,
+  listExpenseAttachmentsWithCloud,
   saveExpenseAttachment,
   type ArchivedExpenseAttachment,
 } from '../lib/expenseArchive';
@@ -215,7 +216,7 @@ export function ExpensesView({ initialFiles, onConsumeInitialFiles }: ExpensesVi
       setAttachmentsMap(new Map());
       return;
     }
-    listExpenseAttachments(workspace.id)
+    listExpenseAttachmentsWithCloud(workspace.id)
       .then((rows) => {
         if (cancelled) return;
         const map = new Map<string, ArchivedExpenseAttachment>();
@@ -1888,7 +1889,19 @@ export function ExpensesView({ initialFiles, onConsumeInitialFiles }: ExpensesVi
                             <>
                               <button
                                 type="button"
-                                onClick={() => setPreviewAttachment(attachment)}
+                                onClick={async () => {
+                                  if (attachment.fileBlob && attachment.fileBlob.size > 0) {
+                                    setPreviewAttachment(attachment);
+                                    return;
+                                  }
+                                  const fetched = await getExpenseAttachment(attachment.expenseId, {
+                                    workspaceId: attachment.workspaceId,
+                                    fileName: attachment.fileName,
+                                    storagePath: attachment.storagePath,
+                                  }).catch(() => null);
+                                  if (fetched) setPreviewAttachment(fetched);
+                                  else notify('Přílohu se nepodařilo stáhnout z cloudu.', 'error');
+                                }}
                                 title={`Náhled: ${attachment.fileName}`}
                                 className="p-1.5 text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-md"
                               >

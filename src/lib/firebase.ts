@@ -5,8 +5,11 @@ import {
   getDocFromServer,
   getFirestore,
   initializeFirestore,
+  persistentLocalCache,
+  persistentMultipleTabManager,
   type Firestore,
 } from 'firebase/firestore';
+import { getStorage } from 'firebase/storage';
 import firebaseConfig from '../../firebase-applet-config.json';
 
 /**
@@ -23,12 +26,17 @@ export const firebaseAppConfig = {
 };
 
 const app = initializeApp(firebaseConfig);
+export const firebaseApp = app;
 
 let dbInstance: Firestore;
 try {
   dbInstance = initializeFirestore(
     app,
-    { experimentalForceLongPolling: true },
+    {
+      experimentalForceLongPolling: true,
+      // Opakované otevření aplikace nenačítá vše znovu ze serveru (úspora čtení).
+      localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() }),
+    },
     SHARED_ANDROID_DATABASE_ID
   );
 } catch {
@@ -37,6 +45,7 @@ try {
 
 export const db = dbInstance;
 export const auth = getAuth(app);
+export const storage = getStorage(app);
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
 

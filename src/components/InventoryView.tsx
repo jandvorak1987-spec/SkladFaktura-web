@@ -127,6 +127,8 @@ export function InventoryView({ onNavigate }: InventoryViewProps) {
     accessibleWarehouses,
     inventory,
     movements,
+    movementsWindowDays,
+    loadOlderMovements,
     userEmail,
     isReadOnlyAccountant,
     notify,
@@ -823,6 +825,18 @@ export function InventoryView({ onNavigate }: InventoryViewProps) {
               <History className="w-3.5 h-3.5" />
               Deník pohybů ({filteredMovements.length})
             </button>
+            {tab === 'MOVEMENTS' && movementsWindowDays !== null && (
+              <span className="inline-flex items-center gap-1.5 px-2 text-xs text-slate-500 whitespace-nowrap">
+                jen posledních {movementsWindowDays} dní
+                <button
+                  type="button"
+                  onClick={loadOlderMovements}
+                  className="font-medium text-slate-700 underline underline-offset-2 hover:text-slate-900"
+                >
+                  Načíst starší
+                </button>
+              </span>
+            )}
             <button
               type="button"
               onClick={() => setTab('AUDIT')}

@@ -43,6 +43,8 @@ export function BankMatchingView({
     expensesStorageMode,
     setLocalExpensesState,
     bankTransactions,
+    bankWindowDays,
+    loadOlderBankTransactions,
     fetchFioTransactions,
     notify,
   } = useApp();
@@ -358,6 +360,18 @@ export function BankMatchingView({
             {activeCompany?.bankAccount || 'Doplňte číslo účtu v nastavení'}
             {activeCompany?.lastBankSyncAt && ` · Poslední synchronizace ${activeCompany.lastBankSyncAt}`}
           </p>
+          {bankWindowDays !== null && (
+            <p className="text-xs text-slate-500 mt-1">
+              Zobrazují se transakce za posledních {bankWindowDays} dní.{' '}
+              <button
+                type="button"
+                onClick={loadOlderBankTransactions}
+                className="font-medium text-slate-700 underline underline-offset-2 hover:text-slate-900"
+              >
+                Načíst starší
+              </button>
+            </p>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-2">

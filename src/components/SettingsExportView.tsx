@@ -3,6 +3,7 @@ import {
   Archive,
   Building2,
   Check,
+  DatabaseBackup,
   Download,
   Eye,
   FileCode2,
@@ -12,6 +13,8 @@ import {
   Shield,
   Smartphone,
   Trash2,
+  TriangleAlert,
+  Upload,
   UserPlus,
   Users,
   Warehouse as WarehouseIcon,
@@ -40,6 +43,18 @@ import {
 } from '../lib/format';
 import { getMonthlyPackPreviewCounts } from '../lib/accountantPack';
 import {
+  BACKUP_COLLECTIONS,
+  BACKUP_COLLECTION_LABELS,
+  IMPORT_MODE_LABELS,
+  applyWorkspaceImport,
+  exportWorkspaceBackup,
+  prepareWorkspaceImport,
+  type BackupManifest,
+  type ImportMode,
+  type ImportResult,
+  type PreparedImport,
+} from '../lib/workspaceBackup';
+import {
   COMPANY_BRAND_PALETTES,
   INVOICE_TEMPLATES,
   type Company,
@@ -60,6 +75,7 @@ export function SettingsExportView() {
     userEmail,
     isCurrentUserAdmin,
     isReadOnlyAccountant,
+    currentUserRole,
     teamMembers,
     companies,
     activeCompany,
@@ -127,6 +143,25 @@ export function SettingsExportView() {
   const [pohodaScope, setPohodaScope] = useState<PohodaExportScope>('BOTH');
   const [onlyUnexported, setOnlyUnexported] = useState(false);
   const [exportingPohoda, setExportingPohoda] = useState(false);
+
+  // Workspace backup (OWNER/ADMIN only)
+  const canManageBackup = currentUserRole === 'OWNER' || currentUserRole === 'ADMIN';
+  const [backupExporting, setBackupExporting] = useState(false);
+  const [backupLastExport, setBackupLastExport] = useState<{
+    manifest: BackupManifest;
+    fileName: string;
+  } | null>(null);
+  const [backupFile, setBackupFile] = useState<File | null>(null);
+  const [backupFileKey, setBackupFileKey] = useState(0);
+  const [backupMode, setBackupMode] = useState<ImportMode>('missingOnly');
+  const [backupPreparing, setBackupPreparing] = useState(false);
+  const [backupPrepared, setBackupPrepared] = useState<PreparedImport | null>(null);
+  const [backupApplying, setBackupApplying] = useState(false);
+  const [backupProgress, setBackupProgress] = useState<{ done: number; total: number } | null>(
+    null
+  );
+  const [backupResult, setBackupResult] = useState<ImportResult | null>(null);
+  const [backupError, setBackupError] = useState('');
 
   useEffect(() => {
     setDraftCompany(activeCompany);
@@ -418,6 +453,67 @@ export function SettingsExportView() {
   );
 
   const nonOwnerCount = teamMembers.filter((m) => m.role !== 'OWNER').length;
+
+  const handleExportBackup = async () => {
+    if (!workspace || !canManageBackup) return;
+    setBackupExporting(true);
+    setBackupError('');
+    try {
+      const res = await exportWorkspaceBackup(workspace.id, { exportedBy: userEmail });
+      setBackupLastExport(res);
+      notify(
+        `Záloha stažena: ${res.manifest.totalDocuments} dokumentů a ${res.manifest.totalAttachments} příloh.`
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Export zálohy selhal.';
+      setBackupError(msg);
+      notify(msg, 'error');
+    } finally {
+      setBackupExporting(false);
+    }
+  };
+
+  const resetBackupImport = () => {
+    setBackupPrepared(null);
+    setBackupResult(null);
+    setBackupProgress(null);
+    setBackupError('');
+  };
+
+  const handlePrepareBackupImport = async () => {
+    if (!workspace || !canManageBackup || !backupFile) return;
+    setBackupPreparing(true);
+    resetBackupImport();
+    try {
+      setBackupPrepared(await prepareWorkspaceImport(backupFile, workspace.id, backupMode));
+    } catch (err) {
+      setBackupError(err instanceof Error ? err.message : 'Zálohu se nepodařilo načíst.');
+    } finally {
+      setBackupPreparing(false);
+    }
+  };
+
+  const handleApplyBackupImport = async () => {
+    if (!backupPrepared || !canManageBackup) return;
+    setBackupApplying(true);
+    setBackupError('');
+    try {
+      const res = await applyWorkspaceImport(backupPrepared, (done, total) =>
+        setBackupProgress({ done, total })
+      );
+      setBackupResult(res);
+      setBackupPrepared(null);
+      setBackupFile(null);
+      setBackupFileKey((k) => k + 1);
+      notify(`Obnova dokončena: zapsáno ${res.written} dokumentů.`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Obnova zálohy selhala.';
+      setBackupError(msg);
+      notify(msg, 'error');
+    } finally {
+      setBackupApplying(false);
+    }
+  };
 
   return (
     <div className="space-y-6">
@@ -1331,6 +1427,280 @@ export function SettingsExportView() {
               Stáhnout POHODA XML balíček
             </button>
           </div>
+
+          {/* WORKSPACE BACKUP (OWNER / ADMIN) */}
+          {canManageBackup && workspace && (
+            <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-5">
+              <div className="flex items-start gap-3">
+                <div className="w-10 h-10 rounded-lg flex items-center justify-center shrink-0 bg-slate-100 text-slate-700">
+                  <DatabaseBackup className="w-5 h-5" />
+                </div>
+                <div>
+                  <h2 className="text-base font-semibold text-slate-900">Záloha workspace</h2>
+                  <p className="text-xs text-slate-500 mt-1 leading-relaxed">
+                    Kompletní záloha pracovního prostoru <strong>{workspace.name}</strong>: všechny
+                    firmy, sklady, skladové karty a pohyby, odběratelé, faktury, bankovní transakce,
+                    náklady a tým, včetně příloh nákladů a příjmových dokladů uložených v tomto
+                    prohlížeči. Obnova nikdy nic nemaže.
+                  </p>
+                </div>
+              </div>
+
+              {/* Export */}
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <p className="text-xs text-slate-500">
+                  Stáhne ZIP se souborem <span className="font-mono">backup.json</span> a složkou{' '}
+                  <span className="font-mono">attachments/</span>.
+                </p>
+                <button
+                  type="button"
+                  disabled={backupExporting || backupApplying}
+                  onClick={handleExportBackup}
+                  className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-lg disabled:opacity-60"
+                >
+                  {backupExporting ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Download className="w-4 h-4" />
+                  )}
+                  {backupExporting ? 'Připravuji zálohu…' : 'Stáhnout zálohu (ZIP)'}
+                </button>
+              </div>
+              {backupLastExport && (
+                <p className="text-xs text-emerald-700 tabular-nums">
+                  Staženo <span className="font-mono">{backupLastExport.fileName}</span>:{' '}
+                  {backupLastExport.manifest.totalDocuments} dokumentů,{' '}
+                  {backupLastExport.manifest.totalAttachments} příloh.
+                </p>
+              )}
+
+              {/* Import */}
+              <div className="border-t border-slate-200 pt-5 space-y-4">
+                <h3 className="text-sm font-semibold text-slate-900">Obnovit ze zálohy</h3>
+
+                <div className="space-y-1">
+                  <label className="block text-xs font-medium text-slate-700">
+                    Soubor zálohy (.zip nebo .json)
+                  </label>
+                  <input
+                    key={backupFileKey}
+                    type="file"
+                    accept=".zip,.json,application/zip,application/json"
+                    disabled={backupPreparing || backupApplying}
+                    onChange={(e) => {
+                      setBackupFile(e.target.files?.[0] || null);
+                      resetBackupImport();
+                    }}
+                    className="block w-full text-xs text-slate-700 file:mr-3 file:px-3 file:py-2 file:text-xs file:font-medium file:border file:border-slate-200 file:rounded-lg file:bg-white hover:file:bg-slate-50"
+                  />
+                </div>
+
+                <div className="space-y-2">
+                  <label className="block text-xs font-medium text-slate-700">Režim obnovy</label>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    {(
+                      [
+                        ['missingOnly', 'Doplní jen dokumenty, které ve workspace chybí.'],
+                        ['overwrite', 'Existující dokumenty nahradí verzí ze zálohy.'],
+                      ] as [ImportMode, string][]
+                    ).map(([id, hint]) => (
+                      <button
+                        key={id}
+                        type="button"
+                        disabled={backupPreparing || backupApplying}
+                        onClick={() => {
+                          setBackupMode(id);
+                          resetBackupImport();
+                        }}
+                        className={`py-2.5 px-3 text-left rounded-lg border transition-colors ${
+                          backupMode === id
+                            ? 'bg-slate-900 text-white border-slate-900'
+                            : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                        }`}
+                      >
+                        <span className="block text-xs font-medium">{IMPORT_MODE_LABELS[id]}</span>
+                        <span
+                          className={`block text-[11px] mt-0.5 ${
+                            backupMode === id ? 'text-slate-300' : 'text-slate-500'
+                          }`}
+                        >
+                          {hint}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {!backupPrepared && (
+                  <button
+                    type="button"
+                    disabled={!backupFile || backupPreparing || backupApplying}
+                    onClick={handlePrepareBackupImport}
+                    className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg disabled:opacity-60"
+                  >
+                    {backupPreparing ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <Eye className="w-4 h-4" />
+                    )}
+                    {backupPreparing ? 'Načítám a ověřuji zálohu…' : 'Načíst a zobrazit souhrn'}
+                  </button>
+                )}
+
+                {backupPrepared && (
+                  <div className="bg-slate-50 border border-slate-200 rounded-lg p-4 space-y-3 text-xs text-slate-700">
+                    <div className="space-y-0.5">
+                      <p>
+                        Záloha workspace{' '}
+                        <strong>
+                          {backupPrepared.parsed.payload.manifest.workspaceName ||
+                            backupPrepared.plan.sourceWorkspaceId}
+                        </strong>{' '}
+                        z{' '}
+                        {new Date(backupPrepared.parsed.payload.manifest.createdAt).toLocaleString(
+                          'cs-CZ'
+                        )}{' '}
+                        (formát v{backupPrepared.parsed.payload.manifest.formatVersion}).
+                      </p>
+                      <p>
+                        Režim: <strong>{IMPORT_MODE_LABELS[backupPrepared.plan.mode]}</strong>
+                      </p>
+                    </div>
+
+                    {!backupPrepared.plan.sameWorkspace && (
+                      <p className="flex items-start gap-1.5 text-amber-800 bg-amber-50 border border-amber-200 rounded-md p-2">
+                        <TriangleAlert className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                        Záloha pochází z jiného workspace ({backupPrepared.plan.sourceWorkspaceId}).
+                        Přístupy (memberEmails) a workspaceId v dokumentech se nastaví podle tohoto
+                        workspace.
+                      </p>
+                    )}
+
+                    <table className="w-full tabular-nums">
+                      <thead>
+                        <tr className="text-left text-slate-500">
+                          <th className="font-medium py-1">Kolekce</th>
+                          <th className="font-medium py-1 text-right">V záloze</th>
+                          <th className="font-medium py-1 text-right">Nové</th>
+                          <th className="font-medium py-1 text-right">Přepsat</th>
+                          <th className="font-medium py-1 text-right">Přeskočit</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {BACKUP_COLLECTIONS.map((c) => {
+                          const row = backupPrepared.plan.perCollection[c];
+                          return (
+                            <tr key={c} className="border-t border-slate-200">
+                              <td className="py-1">{BACKUP_COLLECTION_LABELS[c]}</td>
+                              <td className="py-1 text-right">{row.inBackup}</td>
+                              <td className="py-1 text-right">{row.toCreate}</td>
+                              <td className="py-1 text-right">{row.toOverwrite}</td>
+                              <td className="py-1 text-right">{row.toSkip}</td>
+                            </tr>
+                          );
+                        })}
+                        <tr className="border-t border-slate-300 font-semibold text-slate-900">
+                          <td className="py-1">Celkem</td>
+                          <td className="py-1 text-right">{backupPrepared.plan.totals.inBackup}</td>
+                          <td className="py-1 text-right">{backupPrepared.plan.totals.toCreate}</td>
+                          <td className="py-1 text-right">
+                            {backupPrepared.plan.totals.toOverwrite}
+                          </td>
+                          <td className="py-1 text-right">{backupPrepared.plan.totals.toSkip}</td>
+                        </tr>
+                      </tbody>
+                    </table>
+
+                    <p className="tabular-nums">
+                      Přílohy: v záloze <strong>{backupPrepared.plan.attachments.length}</strong>,
+                      obnoví se <strong>{backupPrepared.plan.attachmentTotals.toWrite}</strong>
+                      {backupPrepared.plan.attachmentTotals.skipped > 0 &&
+                        `, už existuje ${backupPrepared.plan.attachmentTotals.skipped}`}
+                      {backupPrepared.plan.attachmentTotals.foreign > 0 &&
+                        `, patří jinému workspace ${backupPrepared.plan.attachmentTotals.foreign}`}
+                      {backupPrepared.plan.attachmentTotals.missingFile > 0 &&
+                        `, chybí soubor ${backupPrepared.plan.attachmentTotals.missingFile}`}
+                      .
+                    </p>
+                    {backupPrepared.parsed.source === 'json' &&
+                      backupPrepared.plan.attachments.length > 0 && (
+                        <p className="text-amber-800">
+                          Načten samotný JSON – soubory příloh jsou jen v ZIP záloze.
+                        </p>
+                      )}
+
+                    {backupProgress && backupApplying && (
+                      <p className="tabular-nums">
+                        Zapisuji {backupProgress.done} / {backupProgress.total} dokumentů…
+                      </p>
+                    )}
+
+                    <div className="flex flex-wrap items-center gap-2 pt-1">
+                      <button
+                        type="button"
+                        disabled={backupApplying}
+                        onClick={handleApplyBackupImport}
+                        className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-lg disabled:opacity-60"
+                      >
+                        {backupApplying ? (
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                        ) : (
+                          <Upload className="w-4 h-4" />
+                        )}
+                        {backupApplying
+                          ? 'Obnovuji…'
+                          : `Potvrdit a zapsat ${backupPrepared.plan.writes.length} dokumentů`}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={backupApplying}
+                        onClick={resetBackupImport}
+                        className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg disabled:opacity-60"
+                      >
+                        <X className="w-4 h-4" />
+                        Zrušit
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {backupResult && (
+                  <div className="bg-emerald-50 border border-emerald-200 rounded-lg p-4 text-xs text-emerald-900 space-y-1 tabular-nums">
+                    <p className="flex items-center gap-1.5 font-semibold">
+                      <Check className="w-4 h-4" />
+                      Obnova dokončena
+                    </p>
+                    <p>
+                      Zapsáno {backupResult.written} dokumentů ({backupResult.created} nových,{' '}
+                      {backupResult.overwritten} přepsaných) v {backupResult.batches} dávkách,
+                      přeskočeno {backupResult.skipped}.
+                    </p>
+                    <p>
+                      Přílohy: obnoveno {backupResult.attachmentsWritten}, přeskočeno{' '}
+                      {backupResult.attachmentsSkipped}
+                      {backupResult.attachmentErrors.length > 0 &&
+                        `, chyby ${backupResult.attachmentErrors.length}`}
+                      .
+                    </p>
+                    {backupResult.attachmentErrors.length > 0 && (
+                      <ul className="list-disc pl-4 text-red-700">
+                        {backupResult.attachmentErrors.map((e) => (
+                          <li key={e}>{e}</li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {backupError && (
+                <p className="flex items-start gap-1.5 text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg p-3">
+                  <TriangleAlert className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                  {backupError}
+                </p>
+              )}
+            </div>
+          )}
         </div>
       )}
 

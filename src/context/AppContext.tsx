@@ -18,7 +18,7 @@ import {
   updateProfile,
   type User,
 } from 'firebase/auth';
-import { collection, doc, onSnapshot, query, where } from 'firebase/firestore';
+import { collection, doc, onSnapshot, query, Timestamp, where } from 'firebase/firestore';
 import {
   auth,
   db,
@@ -27,7 +27,14 @@ import {
   OperationType,
 } from '../lib/firebase';
 import { ensureSharedWorkspace } from '../lib/firestoreService';
+import { mirrorWorkspaceMembers } from '../lib/workspaceMirror';
 import { loadLocalExpenses } from '../lib/expenseService';
+import {
+  DEFAULT_READ_WINDOW_DAYS,
+  nextReadWindow,
+  readWindowStart,
+  type ReadWindowDays,
+} from '../lib/readWindow';
 import {
   compareInvoicesByNumber,
   extractInvoiceIntroAndNote,
@@ -90,6 +97,10 @@ interface AppContextValue {
   expensesStorageMode: 'cloud' | 'local';
   setLocalExpensesState: React.Dispatch<React.SetStateAction<Expense[]>>;
   bankTransactions: BankTransaction[];
+  movementsWindowDays: ReadWindowDays;
+  bankWindowDays: ReadWindowDays;
+  loadOlderMovements: () => void;
+  loadOlderBankTransactions: () => void;
   lowStockItems: InventoryItem[];
   overdueInvoices: Invoice[];
   overdueExpenses: Expense[];
@@ -156,6 +167,21 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [expenses, setExpenses] = useState<Expense[]>([]);
   const [expensesStorageMode, setExpensesStorageMode] = useState<'cloud' | 'local'>('cloud');
   const [bankTransactions, setBankTransactions] = useState<BankTransaction[]>([]);
+  const [unmatchedBankTransactions, setUnmatchedBankTransactions] = useState<BankTransaction[]>(
+    []
+  );
+  const [windowedBankTransactions, setWindowedBankTransactions] = useState<BankTransaction[]>([]);
+  const [movementsWindowDays, setMovementsWindowDays] =
+    useState<ReadWindowDays>(DEFAULT_READ_WINDOW_DAYS);
+  const [bankWindowDays, setBankWindowDays] = useState<ReadWindowDays>(DEFAULT_READ_WINDOW_DAYS);
+  const loadOlderMovements = useCallback(
+    () => setMovementsWindowDays((d) => nextReadWindow(d)),
+    []
+  );
+  const loadOlderBankTransactions = useCallback(
+    () => setBankWindowDays((d) => nextReadWindow(d)),
+    []
+  );
 
   const [fatalError, setFatalError] = useState<Error | null>(null);
   const [toasts, setToasts] = useState<ToastNotice[]>([]);
@@ -301,18 +327,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
       (err) => captureSnapshotError(err, OperationType.LIST, `workspaces/${workspaceId}/inventory`)
     );
 
-    const unsubMovements = onSnapshot(
-      query(collection(root, 'stockMovements'), where('memberEmails', 'array-contains', userEmail)),
-      (snap) => {
-        const list = snap.docs
-          .map((d) => ({ id: d.id, ...(d.data() as Omit<StockMovement, 'id'>) }))
-          .sort((a, b) => timestampToMs(b.createdAt) - timestampToMs(a.createdAt));
-        setMovements(list);
-      },
-      (err) =>
-        captureSnapshotError(err, OperationType.LIST, `workspaces/${workspaceId}/stockMovements`)
-    );
-
     const unsubClients = onSnapshot(
       query(collection(root, 'clients'), where('memberEmails', 'array-contains', userEmail)),
       (snap) => {
@@ -345,24 +359,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
         setInvoices(list);
       },
       (err) => captureSnapshotError(err, OperationType.LIST, `workspaces/${workspaceId}/invoices`)
-    );
-
-    const unsubBank = onSnapshot(
-      query(
-        collection(root, 'bankTransactions'),
-        where('memberEmails', 'array-contains', userEmail)
-      ),
-      (snap) => {
-        const list = snap.docs
-          .map((d) => ({ id: d.id, ...(d.data() as Omit<BankTransaction, 'id'>) }))
-          .sort((a, b) => {
-            if (b.date !== a.date) return b.date.localeCompare(a.date);
-            return timestampToMs(b.createdAt) - timestampToMs(a.createdAt);
-          });
-        setBankTransactions(list);
-      },
-      (err) =>
-        captureSnapshotError(err, OperationType.LIST, `workspaces/${workspaceId}/bankTransactions`)
     );
 
     const unsubExpenses = onSnapshot(
@@ -398,13 +394,142 @@ export function AppProvider({ children }: { children: ReactNode }) {
       unsubCompanies();
       unsubWarehouses();
       unsubInventory();
-      unsubMovements();
       unsubClients();
       unsubInvoices();
-      unsubBank();
       unsubExpenses();
     };
   }, [authReady, user, userEmail, emailVerified, workspaceId, captureSnapshotError]);
+
+
+  // 3b. Rostoucí kolekce se načítají jen za okno (90 dní), aby počet čtení
+  // nerostl s historií. Když dotaz selže (chybějící složený index), přepne se
+  // na neomezený odběr, aby aplikace nikdy nepřišla o data.
+  useEffect(() => {
+    if (!authReady || !user || !userEmail || !emailVerified || !workspaceId) return;
+    const root = doc(db, 'workspaces', workspaceId);
+
+    const subscribeWindowed = <T,>(
+      collectionName: string,
+      days: ReadWindowDays,
+      apply: (docs: Array<{ id: string; data: () => unknown }>) => void,
+      onFatal: (err: unknown) => void
+    ) => {
+      const base = collection(root, collectionName);
+      const start = readWindowStart(days);
+      const constraints = start
+        ? [
+            where('memberEmails', 'array-contains', userEmail),
+            where('createdAt', '>=', Timestamp.fromDate(start)),
+          ]
+        : [where('memberEmails', 'array-contains', userEmail)];
+      let fallbackUnsub: (() => void) | null = null;
+      const unsub = onSnapshot(
+        query(base, ...constraints),
+        (snap) => apply(snap.docs as Array<{ id: string; data: () => unknown }>),
+        (err) => {
+          if (start) {
+            console.warn(
+              `Okno ${collectionName} (${days} dní) selhalo, načítám celou historii:`,
+              err
+            );
+            fallbackUnsub = onSnapshot(
+              query(base, where('memberEmails', 'array-contains', userEmail)),
+              (snap) => apply(snap.docs as Array<{ id: string; data: () => unknown }>),
+              onFatal
+            );
+          } else {
+            onFatal(err);
+          }
+        }
+      );
+      return () => {
+        unsub();
+        fallbackUnsub?.();
+      };
+    };
+
+    const unsubMovements = subscribeWindowed(
+      'stockMovements',
+      movementsWindowDays,
+      (docs) =>
+        setMovements(
+          docs
+            .map((d) => ({ id: d.id, ...(d.data() as Omit<StockMovement, 'id'>) }))
+            .sort((a, b) => timestampToMs(b.createdAt) - timestampToMs(a.createdAt))
+        ),
+      (err) =>
+        captureSnapshotError(err, OperationType.LIST, `workspaces/${workspaceId}/stockMovements`)
+    );
+
+    const unsubBank = subscribeWindowed(
+      'bankTransactions',
+      bankWindowDays,
+      (docs) =>
+        setWindowedBankTransactions(
+          docs
+            .map((d) => ({ id: d.id, ...(d.data() as Omit<BankTransaction, 'id'>) }))
+            .sort((a, b) => {
+              if (b.date !== a.date) return b.date.localeCompare(a.date);
+              return timestampToMs(b.createdAt) - timestampToMs(a.createdAt);
+            })
+        ),
+      (err) =>
+        captureSnapshotError(err, OperationType.LIST, `workspaces/${workspaceId}/bankTransactions`)
+    );
+
+    // Nespárované transakce se načítají vždy celé, i starší než okno –
+    // jinak by starší nespárovaná platba zmizela z párování.
+    const unsubUnmatched = onSnapshot(
+      query(
+        collection(root, 'bankTransactions'),
+        where('memberEmails', 'array-contains', userEmail),
+        where('matchStatus', '==', 'UNMATCHED')
+      ),
+      (snap) =>
+        setUnmatchedBankTransactions(
+          snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<BankTransaction, 'id'>) }))
+        ),
+      (err) => console.warn('Nespárované bankovní transakce se nepodařilo načíst:', err)
+    );
+
+    return () => {
+      unsubMovements();
+      unsubBank();
+      unsubUnmatched();
+    };
+  }, [
+    authReady,
+    user,
+    userEmail,
+    emailVerified,
+    workspaceId,
+    movementsWindowDays,
+    bankWindowDays,
+    captureSnapshotError,
+  ]);
+
+  useEffect(() => {
+    const byId = new Map<string, BankTransaction>();
+    for (const tx of windowedBankTransactions) byId.set(tx.id, tx);
+    for (const tx of unmatchedBankTransactions) byId.set(tx.id, tx);
+    setBankTransactions(
+      [...byId.values()].sort((a, b) => {
+        if (b.date !== a.date) return b.date.localeCompare(a.date);
+        return timestampToMs(b.createdAt) - timestampToMs(a.createdAt);
+      })
+    );
+  }, [windowedBankTransactions, unmatchedBankTransactions]);
+
+  // Zrcadlo členů do (default) DB pro Storage pravidla (viz workspaceMirror).
+  const mirrorKey = workspace
+    ? `${workspace.id}|${[...(workspace.memberEmails || [])].sort().join(',')}`
+    : '';
+  useEffect(() => {
+    if (!workspace || !mirrorKey) return;
+    mirrorWorkspaceMembers(workspace.id, workspace.memberEmails || [], workspace.ownerEmail || '')
+      .catch((err) => console.warn('Zrcadlení členů workspace selhalo:', err));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mirrorKey]);
 
   const switchCompany = useCallback((companyId: string) => {
     setActiveCompanyId(companyId);
@@ -606,6 +731,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
       expensesStorageMode,
       setLocalExpensesState: setExpenses,
       bankTransactions,
+      movementsWindowDays,
+      bankWindowDays,
+      loadOlderMovements,
+      loadOlderBankTransactions,
       lowStockItems,
       overdueInvoices,
       overdueExpenses,
@@ -651,6 +780,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
       expenses,
       expensesStorageMode,
       bankTransactions,
+      movementsWindowDays,
+      bankWindowDays,
+      loadOlderMovements,
+      loadOlderBankTransactions,
       lowStockItems,
       overdueInvoices,
       overdueExpenses,
