@@ -68,18 +68,10 @@ service firebase.storage {
         );
     }
 
-    // Výpis příloh (záloha/migrace) – list na úrovni složek
-    match /workspaces/{workspaceId}/expense-attachments {
+    // Čtení a výpis příloh pro členy workspace (listAll potřebuje read
+    // na celém podstromu, samotné bloky na složkách nestačily).
+    match /workspaces/{workspaceId}/{allPaths=**} {
       allow read: if isWorkspaceMember(workspaceId);
-    }
-    match /workspaces/{workspaceId}/expense-attachments/{expenseId} {
-      allow read: if isValidId(expenseId) && isWorkspaceMember(workspaceId);
-    }
-    match /workspaces/{workspaceId}/stockin-documents {
-      allow read: if isWorkspaceMember(workspaceId);
-    }
-    match /workspaces/{workspaceId}/stockin-documents/{docId} {
-      allow read: if isValidId(docId) && isWorkspaceMember(workspaceId);
     }
 
     // Přílohy nákladových dokladů
