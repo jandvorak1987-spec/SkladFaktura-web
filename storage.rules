@@ -44,10 +44,11 @@ service firebase.storage {
     }
 
     // Ověření členství ve workspace přes dokument workspaces/{workspaceId} (pole memberEmails)
+    // Jen JEDNO firestore.get(): limit jsou 2 dokumenty na vyhodnocení,
+    // opakované volání get/exists na týž dokument přístup v praxi odmítne.
+    // Chybějící dokument = chyba vyhodnocení = zákaz, což je žádoucí.
     function isWorkspaceMember(workspaceId) {
       return hasVerifiedEmail()
-        && firestore.exists(/databases/(default)/documents/workspaces/$(workspaceId))
-        && firestore.get(/databases/(default)/documents/workspaces/$(workspaceId)).data.memberEmails is list
         && userEmail() in firestore.get(/databases/(default)/documents/workspaces/$(workspaceId)).data.memberEmails;
     }
 
