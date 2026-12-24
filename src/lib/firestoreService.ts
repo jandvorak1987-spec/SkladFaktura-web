@@ -2,6 +2,7 @@ import {
   collection,
   deleteDoc,
   doc,
+  getDoc,
   getDocs,
   increment,
   query,
@@ -73,6 +74,7 @@ import {
   composeInventoryNotesWithMeta,
   parseInventoryProductMeta,
 } from './productUnification';
+import { nextAccountantEmails } from './workspaceRoles';
 
 function normalizeEmail(user: User): string {
   return (user.email || '').trim().toLowerCase();
@@ -80,6 +82,21 @@ function normalizeEmail(user: User): string {
 
 function wsRoot(workspaceId: string) {
   return doc(db, 'workspaces', workspaceId);
+}
+
+/**
+ * Složí Workspace z dat dokumentu. `accountantEmails` musí přežít, jinak by
+ * další úprava týmu (počítaná z objektu v paměti) účetní z pole vymazala.
+ */
+export function workspaceFromDoc(id: string, data: unknown): Workspace {
+  const raw = (data || {}) as Omit<Workspace, 'id'>;
+  return {
+    ...raw,
+    id,
+    memberEmails: Array.isArray(raw.memberEmails) ? raw.memberEmails : [],
+    adminEmails: Array.isArray(raw.adminEmails) ? raw.adminEmails : [],
+    accountantEmails: Array.isArray(raw.accountantEmails) ? raw.accountantEmails : [],
+  };
 }
 
 /**
@@ -96,9 +113,7 @@ export async function ensureSharedWorkspace(user: User): Promise<Workspace> {
     const snap = await getDocs(
       query(collection(db, 'workspaces'), where('memberEmails', 'array-contains', email))
     );
-    const list = snap.docs.map(
-      (d) => ({ id: d.id, ...(d.data() as Omit<Workspace, 'id'>) }) as Workspace
-    );
+    const list = snap.docs.map((d) => workspaceFromDoc(d.id, d.data()));
 
     const chosen =
       list.find((w) => w.ownerUid !== uid) || list.find((w) => w.ownerUid === uid) || null;
@@ -118,6 +133,7 @@ export async function ensureSharedWorkspace(user: User): Promise<Workspace> {
       name: 'Společný sklad & fakturace',
       memberEmails: members,
       adminEmails: admins,
+      accountantEmails: [],
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
@@ -129,6 +145,7 @@ export async function ensureSharedWorkspace(user: User): Promise<Workspace> {
       name: 'Společný sklad & fakturace',
       memberEmails: members,
       adminEmails: admins,
+      accountantEmails: [],
     };
     await ensureDefaultEntitiesExist(created, email, displayName);
     return created;
@@ -355,12 +372,21 @@ export async function addColleague(params: {
     targetRole === 'ADMIN'
       ? Array.from(new Set([...workspace.adminEmails.map((e) => e.toLowerCase()), cleanEmail]))
       : Array.from(new Set(workspace.adminEmails.map((e) => e.toLowerCase())));
+  // Podle zamýšlené role – i když se člen níže uloží fallbackem jako MEMBER + "[Účetní]".
+  const updatedAccountants = nextAccountantEmails({
+    current: workspace.accountantEmails,
+    targetEmail: cleanEmail,
+    role: targetRole,
+    ownerEmail: workspace.ownerEmail,
+    members: currentMembers,
+  });
 
   const root = wsRoot(workspace.id);
   try {
     await updateDoc(root, {
       memberEmails: updatedMembers,
       adminEmails: updatedAdmins,
+      accountantEmails: updatedAccountants,
       updatedAt: serverTimestamp(),
     });
 
@@ -403,8 +429,10 @@ export async function setColleagueRole(params: {
   callerEmail: string;
   member: TeamMember;
   newRole: Exclude<TeamRole, 'OWNER'>;
+  /** Volitelně – doplní do accountantEmails starší účetní, kteří v poli chybí. */
+  currentMembers?: TeamMember[];
 }): Promise<void> {
-  const { workspace, callerEmail, member, newRole } = params;
+  const { workspace, callerEmail, member, newRole, currentMembers } = params;
   const myEmail = callerEmail.trim().toLowerCase();
   if (!hasAdminRights(workspace, myEmail)) {
     throw new Error('Pouze administrátor může měnit oprávnění kolegů.');
@@ -425,12 +453,25 @@ export async function setColleagueRole(params: {
         )
       );
 
+  // Podle zamýšlené role newRole, ne podle fallbacku MEMBER + "[Účetní]".
+  const updatedAccountants = nextAccountantEmails({
+    current: workspace.accountantEmails,
+    targetEmail,
+    role: newRole,
+    ownerEmail: workspace.ownerEmail,
+    members: currentMembers,
+  });
+
   const cleanName = stripAccountantTag(member.displayName || member.email.split('@')[0]).slice(0, 108);
   const root = wsRoot(workspace.id);
 
   const commitRole = async (roleValue: TeamRole, nameValue: string) => {
     const batch = writeBatch(db);
-    batch.update(root, { adminEmails: updatedAdmins, updatedAt: serverTimestamp() });
+    batch.update(root, {
+      adminEmails: updatedAdmins,
+      accountantEmails: updatedAccountants,
+      updatedAt: serverTimestamp(),
+    });
     batch.update(doc(root, 'teamMembers', member.id), {
       role: roleValue,
       displayName: nameValue,
@@ -480,8 +521,10 @@ export async function removeColleague(params: {
   workspace: Workspace;
   callerEmail: string;
   member: TeamMember;
+  /** Volitelně – doplní do accountantEmails starší účetní, kteří v poli chybí. */
+  currentMembers?: TeamMember[];
 }): Promise<void> {
-  const { workspace, callerEmail, member } = params;
+  const { workspace, callerEmail, member, currentMembers } = params;
   const myEmail = callerEmail.trim().toLowerCase();
   if (!hasAdminRights(workspace, myEmail)) {
     throw new Error('Pouze administrátor může odebírat kolegy.');
@@ -506,12 +549,20 @@ export async function removeColleague(params: {
         .filter((e) => e !== targetEmail || e === ownerLow)
     )
   );
+  const updatedAccountants = nextAccountantEmails({
+    current: workspace.accountantEmails,
+    targetEmail,
+    role: null,
+    ownerEmail: workspace.ownerEmail,
+    members: currentMembers,
+  });
 
   const root = wsRoot(workspace.id);
   const batch = writeBatch(db);
   batch.update(root, {
     memberEmails: updatedMembers,
     adminEmails: updatedAdmins,
+    accountantEmails: updatedAccountants,
     updatedAt: serverTimestamp(),
   });
   batch.delete(doc(root, 'teamMembers', member.id));
@@ -531,6 +582,91 @@ export async function removeColleague(params: {
 // =============================================================================
 // COMPANIES & WAREHOUSES
 // =============================================================================
+function fioSecretDoc(workspaceId: string, companyId: string) {
+  return doc(wsRoot(workspaceId), 'companies', companyId, 'secrets', 'fio');
+}
+
+export async function getCompanyFioToken(
+  workspace: Workspace,
+  companyId: string,
+  userEmail: string
+): Promise<string> {
+  if (!hasAdminRights(workspace, userEmail)) return '';
+  const secretRef = fioSecretDoc(workspace.id, companyId);
+  try {
+    const snap = await getDoc(secretRef);
+    if (!snap.exists()) return '';
+    return String(snap.data()?.token ?? '').trim().slice(0, 160);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, secretRef.path);
+  }
+}
+
+export async function saveCompanyFioToken(
+  workspace: Workspace,
+  companyId: string,
+  token: string,
+  userEmail: string
+): Promise<void> {
+  if (!hasAdminRights(workspace, userEmail)) {
+    throw new Error('Fio API token může měnit pouze administrátor.');
+  }
+  const secretRef = fioSecretDoc(workspace.id, companyId);
+  try {
+    await setDoc(secretRef, {
+      token: token.trim().slice(0, 160),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, secretRef.path);
+  }
+}
+
+/**
+ * Reads the Fio API token from `companies/{companyId}/secrets/fio` (admin only).
+ * If missing/empty in `secrets/fio` while legacy `company.fioApiToken` is non-empty,
+ * migrates it atomically to `secrets/fio` and clears `fioApiToken` on the company document.
+ */
+export async function loadOrMigrateCompanyFioToken(
+  workspace: Workspace,
+  company: Company,
+  userEmail: string
+): Promise<{ token: string; migrated: boolean }> {
+  if (!hasAdminRights(workspace, userEmail)) {
+    return { token: '', migrated: false };
+  }
+  const secretRef = fioSecretDoc(workspace.id, company.id);
+  try {
+    const snap = await getDoc(secretRef);
+    const existingSecret = snap.exists()
+      ? String(snap.data()?.token ?? '').trim().slice(0, 160)
+      : '';
+    if (existingSecret) {
+      return { token: existingSecret, migrated: false };
+    }
+
+    const legacyToken = (company.fioApiToken || '').trim().slice(0, 160);
+    if (!legacyToken) {
+      return { token: '', migrated: false };
+    }
+
+    const companyRef = doc(wsRoot(workspace.id), 'companies', company.id);
+    const batch = writeBatch(db);
+    batch.set(secretRef, {
+      token: legacyToken,
+      updatedAt: serverTimestamp(),
+    });
+    batch.update(companyRef, {
+      fioApiToken: '',
+      updatedAt: serverTimestamp(),
+    });
+    await batch.commit();
+    return { token: legacyToken, migrated: true };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, secretRef.path);
+  }
+}
+
 export async function saveCompany(workspace: Workspace, company: Company): Promise<void> {
   const path = `workspaces/${workspace.id}/companies/${company.id}`;
   try {
@@ -548,7 +684,7 @@ export async function saveCompany(workspace: Workspace, company: Company): Promi
         .toUpperCase()
         .slice(0, 40),
       bic: company.bic.trim().toUpperCase().slice(0, 20),
-      fioApiToken: company.fioApiToken.trim().slice(0, 160),
+      fioApiToken: '',
       lastBankSyncAt: company.lastBankSyncAt.trim().slice(0, 40),
       email: company.email.trim().slice(0, 160),
       phone: company.phone.trim().slice(0, 40),
@@ -624,7 +760,7 @@ export async function createCompany(params: {
     bankAccount: draft.bankAccount.trim().slice(0, 40),
     iban: computedIban,
     bic: draft.bic.trim().toUpperCase().slice(0, 20),
-    fioApiToken: draft.fioApiToken.trim().slice(0, 160),
+    fioApiToken: '',
     lastBankSyncAt: '',
     email: draft.email.trim().slice(0, 160),
     phone: draft.phone.trim().slice(0, 40),
@@ -636,6 +772,14 @@ export async function createCompany(params: {
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
   });
+
+  const cleanFioToken = draft.fioApiToken.trim().slice(0, 160);
+  if (cleanFioToken) {
+    batch.set(fioSecretDoc(workspace.id, newCompanyId), {
+      token: cleanFioToken,
+      updatedAt: serverTimestamp(),
+    });
+  }
 
   if (createDedicatedWarehouse) {
     const whRef = doc(root, 'warehouses', `wh_${newCompanyId}`);

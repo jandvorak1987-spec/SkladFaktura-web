@@ -1,16 +1,37 @@
 rules_version = '2';
-
 service cloud.firestore {
   match /databases/{database}/documents {
 
-    // Global Safety Net (Default Deny for everyone except verified Admin)
+    // Global default-deny safety net (verified primary admin has read-only discovery/sync access; all writes strictly governed per collection)
     match /{document=**} {
-      allow read, write: if isAdmin();
+      allow read: if isPrimaryAdmin();
+      allow write: if false;
     }
 
-    // =========================================================================
-    // Global Primitives & Identity Helpers
-    // =========================================================================
+    // --- GLOBAL PRIMITIVE HELPERS ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function hasVerifiedEmail() {
+      return isSignedIn() &&
+             request.auth.token.email is string &&
+             request.auth.token.email.size() > 0 &&
+             request.auth.token.email_verified == true;
+    }
+
+    function userEmail() {
+      return request.auth.token.email.lower();
+    }
+
+    function isPrimaryAdmin() {
+      return hasVerifiedEmail() && userEmail() == 'jan.dvorak1987@gmail.com';
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
     function incoming() {
       return request.resource.data;
     }
@@ -19,1238 +40,920 @@ service cloud.firestore {
       return resource.data;
     }
 
-    function isSignedIn() {
-      return request.auth != null;
+    function isNum(v) {
+      return v is int || v is float;
     }
 
-    function isVerified() {
-      return isSignedIn() && request.auth.token.email_verified == true;
+    function isValidStr(v, minLen, maxLen) {
+      return v is string && v.size() >= minLen && v.size() <= maxLen;
     }
 
-    function hasVerifiedEmail() {
-      return isVerified()
-        && request.auth.token.email is string
-        && request.auth.token.email.size() >= 3
-        && request.auth.token.email.size() <= 160;
+    function optStr(v, maxLen) {
+      return v is string && v.size() <= maxLen;
     }
 
-    function userEmail() {
-      return request.auth.token.email.lower();
+    function isValidTimestamp(v) {
+      return v is timestamp && v <= request.time;
     }
 
-    function isAdmin() {
-      return hasVerifiedEmail()
-        && userEmail() == 'jan.dvorak1987@gmail.com';
+    function isValidEmailList(listVal) {
+      return listVal is list &&
+             listVal.size() >= 1 &&
+             listVal.size() <= 10 &&
+             listVal[0] is string;
     }
 
-    function isOwner(userId) {
-      return isSignedIn() && request.auth.uid == userId;
+    // Parent Gate helpers (used ONLY in get/create/update/delete, NEVER in allow list)
+    function workspaceDoc(workspaceId) {
+      return get(/databases/$(database)/documents/workspaces/$(workspaceId)).data;
     }
 
-    function isValidId(id) {
-      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
-    }
-
-    function isValidInviteCodeStr(code) {
-      return code is string && code.size() >= 6 && code.size() <= 24 && code.matches('^[A-Z0-9\\-]+$');
-    }
-
-    function isValidEmailList(arr) {
-      return arr is list
-        && arr.size() >= 1
-        && arr.size() <= 10
-        && arr[0] is string
-        && arr[0].size() >= 3
-        && arr[0].size() <= 160;
-    }
-
-    // Legacy UID-based workspace membership helpers
     function isWorkspaceMember(workspaceId) {
-      return isSignedIn() && exists(/databases/$(database)/documents/workspaces/$(workspaceId)/members/$(request.auth.uid));
+      return hasVerifiedEmail() &&
+             exists(/databases/$(database)/documents/workspaces/$(workspaceId)) &&
+             userEmail() in workspaceDoc(workspaceId).memberEmails;
     }
 
-    function getMemberRole(workspaceId) {
-      return get(/databases/$(database)/documents/workspaces/$(workspaceId)/members/$(request.auth.uid)).data.role;
+    function isWorkspaceAdmin(workspaceId) {
+      return hasVerifiedEmail() &&
+             exists(/databases/$(database)/documents/workspaces/$(workspaceId)) &&
+             userEmail() in workspaceDoc(workspaceId).adminEmails;
     }
 
-    function isWorkspaceOwner(workspaceId) {
-      return isWorkspaceMember(workspaceId) && getMemberRole(workspaceId) == 'owner';
+    function isWorkspaceWriter(workspaceId) {
+      return hasVerifiedEmail() &&
+             exists(/databases/$(database)/documents/workspaces/$(workspaceId)) &&
+             userEmail() in workspaceDoc(workspaceId).memberEmails &&
+             (userEmail() in workspaceDoc(workspaceId).adminEmails ||
+              !(userEmail() in workspaceDoc(workspaceId).get('accountantEmails', [])));
     }
 
-    function isWorkspaceManagerOrOwner(workspaceId) {
-      return isWorkspaceMember(workspaceId) && getMemberRole(workspaceId) in ['owner', 'manager'];
-    }
-
-    // Shared Android & Web SkladFaktura workspace membership helpers (Master Gate via parent /workspaces/{workspaceId})
-    function isSharedWorkspaceMember(workspaceId) {
-      return hasVerifiedEmail()
-        && exists(/databases/$(database)/documents/workspaces/$(workspaceId))
-        && get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.memberEmails is list
-        && userEmail() in get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.memberEmails;
-    }
-
-    function isSharedWorkspaceAdmin(workspaceId) {
-      return hasVerifiedEmail()
-        && exists(/databases/$(database)/documents/workspaces/$(workspaceId))
-        && get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.adminEmails is list
-        && userEmail() in get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.adminEmails;
-    }
-
-    // =========================================================================
-    // Validation Blueprints - Legacy Schema
-    // =========================================================================
-    function isValidUserProfile(data, userId) {
-      return data.keys().hasAll(['uid', 'displayName', 'email', 'activeWorkspaceId', 'workspaceIds', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['uid', 'displayName', 'email', 'activeWorkspaceId', 'workspaceIds', 'createdAt', 'updatedAt'])
-        && data.uid == userId
-        && isValidId(data.uid)
-        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
-        && data.email is string && data.email.size() <= 160
-        && data.activeWorkspaceId is string && data.activeWorkspaceId.size() <= 128
-        && data.workspaceIds is list && data.workspaceIds.size() <= 10
-        && (data.workspaceIds.size() == 0 || (data.workspaceIds[0] is string && data.workspaceIds[0].size() <= 128))
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
-    }
+    // --- ENTITY VALIDATION BLUEPRINTS ---
 
     function isValidWorkspace(data) {
-      return data.keys().hasAll([
-          'name', 'ico', 'dic', 'isVatPayer', 'address', 'city', 'zip', 'email', 'phone',
-          'bankAccount', 'iban', 'defaultVatRate', 'invoicePrefix', 'nextInvoiceNumber',
-          'inviteCode', 'ownerId', 'createdAt', 'updatedAt'
-        ])
-        && data.keys().hasOnly([
-          'name', 'ico', 'dic', 'isVatPayer', 'address', 'city', 'zip', 'email', 'phone',
-          'bankAccount', 'iban', 'defaultVatRate', 'invoicePrefix', 'nextInvoiceNumber',
-          'inviteCode', 'ownerId', 'createdAt', 'updatedAt'
-        ])
-        && data.name is string && data.name.size() >= 1 && data.name.size() <= 140
-        && data.ico is string && data.ico.size() <= 20
-        && data.dic is string && data.dic.size() <= 24
-        && data.isVatPayer is bool
-        && data.address is string && data.address.size() <= 200
-        && data.city is string && data.city.size() <= 100
-        && data.zip is string && data.zip.size() <= 20
-        && data.email is string && data.email.size() <= 160
-        && data.phone is string && data.phone.size() <= 40
-        && data.bankAccount is string && data.bankAccount.size() <= 40
-        && data.iban is string && data.iban.size() <= 40
-        && data.defaultVatRate is number && data.defaultVatRate >= 0 && data.defaultVatRate <= 30
-        && data.invoicePrefix is string && data.invoicePrefix.size() <= 16
-        && data.nextInvoiceNumber is number && data.nextInvoiceNumber >= 1 && data.nextInvoiceNumber <= 9999999
-        && isValidInviteCodeStr(data.inviteCode)
-        && isValidId(data.ownerId)
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
+      return isValidStr(data.ownerUid, 1, 128) &&
+             isValidStr(data.ownerEmail, 3, 160) &&
+             isValidStr(data.name, 1, 160) &&
+             isValidEmailList(data.memberEmails) &&
+             isValidEmailList(data.adminEmails) &&
+             (!('accountantEmails' in data) ||
+              (data.accountantEmails is list && data.accountantEmails.size() <= 10)) &&
+             data.ownerEmail in data.memberEmails &&
+             data.ownerEmail in data.adminEmails &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
     }
 
-    function isValidInviteCode(data, code) {
-      return data.keys().hasAll(['code', 'workspaceId', 'workspaceName', 'createdBy', 'active', 'createdAt'])
-        && data.keys().hasOnly(['code', 'workspaceId', 'workspaceName', 'createdBy', 'active', 'createdAt'])
-        && data.code == code
-        && isValidInviteCodeStr(data.code)
-        && isValidId(data.workspaceId)
-        && data.workspaceName is string && data.workspaceName.size() >= 1 && data.workspaceName.size() <= 140
-        && isValidId(data.createdBy)
-        && data.active is bool
-        && data.createdAt is timestamp;
+    function isValidTeamMember(data, workspaceId) {
+      return data.workspaceId == workspaceId &&
+             isValidStr(data.email, 3, 160) &&
+             isValidStr(data.displayName, 1, 120) &&
+             data.role in ['OWNER', 'ADMIN', 'MEMBER', 'ACCOUNTANT'] &&
+             isValidEmailList(data.memberEmails) &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
     }
 
-    function isValidMember(data, workspaceId, memberId) {
-      return data.keys().hasAll(['uid', 'workspaceId', 'displayName', 'email', 'role', 'inviteCodeUsed', 'joinedAt'])
-        && data.keys().hasOnly(['uid', 'workspaceId', 'displayName', 'email', 'role', 'inviteCodeUsed', 'joinedAt'])
-        && data.uid == memberId
-        && isValidId(data.uid)
-        && data.workspaceId == workspaceId
-        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
-        && data.email is string && data.email.size() <= 160
-        && data.role in ['owner', 'manager', 'warehouse']
-        && data.inviteCodeUsed is string && data.inviteCodeUsed.size() <= 24
-        && data.joinedAt is timestamp;
+    function isValidInvoiceTemplate(data) {
+      return !('invoiceTemplate' in data) ||
+             data.invoiceTemplate in ['IOS_GLASS', 'IDOKLAD_PRO', 'CLASSIC', 'MODERN_BANNER', 'MINIMAL', 'EXECUTIVE_SIDEBAR'];
     }
 
-    function isValidProduct(data, workspaceId) {
-      return data.keys().hasAll([
-          'workspaceId', 'sku', 'ean', 'name', 'category', 'unit', 'quantity', 'minStock',
-          'purchasePrice', 'salePrice', 'vatRate', 'location', 'note',
-          'createdBy', 'updatedBy', 'createdAt', 'updatedAt'
-        ])
-        && data.keys().hasOnly([
-          'workspaceId', 'sku', 'ean', 'name', 'category', 'unit', 'quantity', 'minStock',
-          'purchasePrice', 'salePrice', 'vatRate', 'location', 'note',
-          'createdBy', 'updatedBy', 'createdAt', 'updatedAt'
-        ])
-        && data.workspaceId == workspaceId
-        && data.sku is string && data.sku.size() >= 1 && data.sku.size() <= 64
-        && data.ean is string && data.ean.size() <= 32
-        && data.name is string && data.name.size() >= 1 && data.name.size() <= 160
-        && data.category is string && data.category.size() <= 80
-        && data.unit is string && data.unit.size() >= 1 && data.unit.size() <= 16
-        && data.quantity is number && data.quantity >= -1000000 && data.quantity <= 100000000
-        && data.minStock is number && data.minStock >= 0 && data.minStock <= 100000000
-        && data.purchasePrice is number && data.purchasePrice >= 0 && data.purchasePrice <= 100000000
-        && data.salePrice is number && data.salePrice >= 0 && data.salePrice <= 100000000
-        && data.vatRate is number && data.vatRate >= 0 && data.vatRate <= 30
-        && data.location is string && data.location.size() <= 64
-        && data.note is string && data.note.size() <= 400
-        && isValidId(data.createdBy)
-        && data.updatedBy == request.auth.uid
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
+    function isValidCompany(data, workspaceId) {
+      return data.workspaceId == workspaceId &&
+             isValidEmailList(data.memberEmails) &&
+             isValidStr(data.name, 1, 160) &&
+             optStr(data.ico, 20) &&
+             optStr(data.dic, 25) &&
+             optStr(data.street, 160) &&
+             optStr(data.city, 120) &&
+             optStr(data.zip, 20) &&
+             optStr(data.bankName, 80) &&
+             optStr(data.bankAccount, 40) &&
+             optStr(data.iban, 40) &&
+             optStr(data.bic, 20) &&
+             optStr(data.fioApiToken, 160) &&
+             optStr(data.lastBankSyncAt, 40) &&
+             optStr(data.email, 160) &&
+             optStr(data.phone, 40) &&
+             optStr(data.invoicePrefix, 20) &&
+             data.nextInvoiceNumber is int && data.nextInvoiceNumber >= 1 && data.nextInvoiceNumber <= 99999999 &&
+             data.vatPayer is bool &&
+             data.accentIndex is int && data.accentIndex >= 0 && data.accentIndex <= 5 &&
+             isValidInvoiceTemplate(data) &&
+              (!('registryInfo' in data) || optStr(data.registryInfo, 300)) &&
+              (!('logoBase64' in data) || optStr(data.logoBase64, 160000)) &&
+              (!('signatureBase64' in data) || optStr(data.signatureBase64, 160000)) &&
+              (!('defaultLegalNotice' in data) || optStr(data.defaultLegalNotice, 800)) &&
+              (!('defaultPaymentLinkTemplate' in data) || optStr(data.defaultPaymentLinkTemplate, 300)) &&
+              isValidTimestamp(data.createdAt) &&
+              isValidTimestamp(data.updatedAt);
+     }
+
+    function isValidWarehouse(data, workspaceId) {
+      return data.workspaceId == workspaceId &&
+             isValidEmailList(data.memberEmails) &&
+             isValidStr(data.name, 1, 120) &&
+             isValidStr(data.code, 1, 40) &&
+             data.shared is bool &&
+             isValidStr(data.ownerCompanyId, 0, 64) &&
+             isValidStr(data.location, 0, 160) &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
     }
 
-    function isValidMovement(data, workspaceId) {
-      return data.keys().hasAll([
-          'workspaceId', 'productId', 'productName', 'productSku', 'type',
-          'quantityDelta', 'quantityAfter', 'unit', 'unitPrice',
-          'reference', 'note', 'source', 'performedByUid', 'performedByName', 'createdAt'
-        ])
-        && data.keys().hasOnly([
-          'workspaceId', 'productId', 'productName', 'productSku', 'type',
-          'quantityDelta', 'quantityAfter', 'unit', 'unitPrice',
-          'reference', 'note', 'source', 'performedByUid', 'performedByName', 'createdAt'
-        ])
-        && data.workspaceId == workspaceId
-        && isValidId(data.productId)
-        && data.productName is string && data.productName.size() >= 1 && data.productName.size() <= 160
-        && data.productSku is string && data.productSku.size() >= 1 && data.productSku.size() <= 64
-        && data.type in ['in', 'out', 'invoice', 'adjustment']
-        && data.quantityDelta is number && data.quantityDelta >= -1000000 && data.quantityDelta <= 1000000
-        && data.quantityAfter is number && data.quantityAfter >= -1000000 && data.quantityAfter <= 100000000
-        && data.unit is string && data.unit.size() >= 1 && data.unit.size() <= 16
-        && data.unitPrice is number && data.unitPrice >= 0 && data.unitPrice <= 100000000
-        && data.reference is string && data.reference.size() <= 80
-        && data.note is string && data.note.size() <= 300
-        && data.source in ['web', 'android']
-        && data.performedByUid == request.auth.uid
-        && data.performedByName is string && data.performedByName.size() >= 1 && data.performedByName.size() <= 120
-        && data.createdAt is timestamp;
+    function isValidInventoryItem(data, workspaceId) {
+      return data.workspaceId == workspaceId &&
+             isValidEmailList(data.memberEmails) &&
+             isValidStr(data.sku, 1, 64) &&
+             isValidStr(data.name, 1, 200) &&
+             isValidStr(data.ean, 0, 40) &&
+             isValidStr(data.category, 0, 80) &&
+             isValidStr(data.unit, 1, 20) &&
+             isNum(data.quantity) && data.quantity >= -9999999 && data.quantity <= 9999999 &&
+             isNum(data.minQuantity) && data.minQuantity >= 0 && data.minQuantity <= 9999999 &&
+             isNum(data.purchasePrice) && data.purchasePrice >= 0 && data.purchasePrice <= 99999999 &&
+             isNum(data.salePrice) && data.salePrice >= 0 && data.salePrice <= 99999999 &&
+             data.vatRate is int && (data.vatRate == 0 || data.vatRate == 12 || data.vatRate == 21) &&
+             isValidStr(data.warehouseId, 1, 64) &&
+             isValidStr(data.supplierName, 0, 160) &&
+             isValidStr(data.notes, 0, 500) &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
     }
 
-    function isValidCustomer(data, workspaceId) {
-      return data.keys().hasAll([
-          'workspaceId', 'name', 'type', 'ico', 'dic', 'address', 'city', 'zip',
-          'email', 'phone', 'note', 'createdBy', 'createdAt', 'updatedAt'
-        ])
-        && data.keys().hasOnly([
-          'workspaceId', 'name', 'type', 'ico', 'dic', 'address', 'city', 'zip',
-          'email', 'phone', 'note', 'createdBy', 'createdAt', 'updatedAt'
-        ])
-        && data.workspaceId == workspaceId
-        && data.name is string && data.name.size() >= 1 && data.name.size() <= 160
-        && data.type in ['customer', 'supplier', 'both']
-        && data.ico is string && data.ico.size() <= 20
-        && data.dic is string && data.dic.size() <= 24
-        && data.address is string && data.address.size() <= 200
-        && data.city is string && data.city.size() <= 100
-        && data.zip is string && data.zip.size() <= 20
-        && data.email is string && data.email.size() <= 160
-        && data.phone is string && data.phone.size() <= 40
-        && data.note is string && data.note.size() <= 400
-        && isValidId(data.createdBy)
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
+    function isValidStockMovement(data, workspaceId) {
+      return data.workspaceId == workspaceId &&
+             isValidEmailList(data.memberEmails) &&
+             isValidStr(data.itemId, 1, 64) &&
+             isValidStr(data.itemName, 1, 200) &&
+             isValidStr(data.itemSku, 0, 64) &&
+             isValidStr(data.warehouseId, 1, 64) &&
+             isValidStr(data.companyId, 1, 64) &&
+             data.movementType in ['RECEIPT', 'ISSUE', 'ADJUSTMENT'] &&
+             isNum(data.quantityDelta) && data.quantityDelta >= -9999999 && data.quantityDelta <= 9999999 &&
+             isValidStr(data.unit, 1, 20) &&
+             isNum(data.unitPrice) && data.unitPrice >= 0 && data.unitPrice <= 99999999 &&
+             isValidStr(data.documentRef, 0, 100) &&
+             isValidStr(data.note, 0, 300) &&
+             isValidTimestamp(data.createdAt);
+    }
+
+    function isValidClient(data, workspaceId) {
+      return data.workspaceId == workspaceId &&
+             isValidEmailList(data.memberEmails) &&
+             isValidStr(data.name, 1, 200) &&
+             isValidStr(data.ico, 0, 20) &&
+             isValidStr(data.dic, 0, 25) &&
+             isValidStr(data.street, 0, 200) &&
+             isValidStr(data.city, 0, 120) &&
+             isValidStr(data.zip, 0, 20) &&
+             isValidStr(data.country, 0, 80) &&
+             isValidStr(data.email, 0, 160) &&
+             isValidStr(data.phone, 0, 40) &&
+             isValidStr(data.bankAccount, 0, 40) &&
+             isValidStr(data.notes, 0, 500) &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidInvoiceOptionalFields(data) {
+      return data.get('documentType', 'INVOICE') in ['INVOICE', 'PROFORMA', 'TAX_RECEIPT', 'CREDIT_NOTE', 'OFFER', 'SIMPLIFIED_RECEIPT'] &&
+             data.get('constantSymbol', '') is string &&
+             data.get('specificSymbol', '') is string &&
+             data.get('orderNumber', '') is string &&
+             data.get('reverseCharge', false) is bool &&
+             data.get('relatedInvoiceNumber', '') is string &&
+             data.get('recurringInterval', 'NONE') in ['NONE', 'MONTHLY', 'QUARTERLY', 'YEARLY'] &&
+             data.get('reminderCount', 0) is int && data.get('reminderCount', 0) >= 0 && data.get('reminderCount', 0) <= 99 &&
+             data.get('lastReminderDate', '') is string &&
+             data.get('clientEmail', '') is string &&
+             data.get('exchangeRate', 1) is number && data.get('exchangeRate', 1) > 0 &&
+             data.get('documentLanguage', 'CS') in ['CS', 'EN', 'DE', 'SK'] &&
+             data.get('paymentLinkUrl', '') is string && data.get('paymentLinkUrl', '').size() <= 400 &&
+             data.get('sentAt', '') is string &&
+             data.get('clientViewedAt', '') is string &&
+             data.get('companyRegistryInfo', '') is string && data.get('companyRegistryInfo', '').size() <= 300 &&
+             data.get('companyVatPayer', true) is bool &&
+             data.get('recyclingFeeTotal', 0) is number && data.get('recyclingFeeTotal', 0) >= 0 &&
+             data.get('exciseTaxAmount', 0) is number && data.get('exciseTaxAmount', 0) >= 0 &&
+             data.get('legalNotice', '') is string && data.get('legalNotice', '').size() <= 1500 &&
+             data.get('invoiceTemplate', 'IOS_GLASS') in ['IOS_GLASS', 'IDOKLAD_PRO', 'MODERN_BANNER', 'CLASSIC', 'MINIMAL', 'EXECUTIVE_SIDEBAR'];
     }
 
     function isValidInvoice(data, workspaceId) {
-      return data.keys().hasAll([
-          'workspaceId', 'number', 'variableSymbol', 'customerId', 'customerName',
-          'customerIco', 'customerDic', 'customerAddress', 'issueDate', 'taxableDate',
-          'dueDate', 'paymentMethod', 'status', 'stockDeducted', 'items',
-          'subtotal', 'vatTotal', 'total', 'note', 'source',
-          'createdBy', 'createdByName', 'paidAt', 'createdAt', 'updatedAt'
-        ])
-        && data.keys().hasOnly([
-          'workspaceId', 'number', 'variableSymbol', 'customerId', 'customerName',
-          'customerIco', 'customerDic', 'customerAddress', 'issueDate', 'taxableDate',
-          'dueDate', 'paymentMethod', 'status', 'stockDeducted', 'items',
-          'subtotal', 'vatTotal', 'total', 'note', 'source',
-          'createdBy', 'createdByName', 'paidAt', 'createdAt', 'updatedAt'
-        ])
-        && data.workspaceId == workspaceId
-        && data.number is string && data.number.size() >= 1 && data.number.size() <= 40
-        && data.variableSymbol is string && data.variableSymbol.size() >= 1 && data.variableSymbol.size() <= 20
-        && data.customerId is string && data.customerId.size() <= 128
-        && data.customerName is string && data.customerName.size() >= 1 && data.customerName.size() <= 160
-        && data.customerIco is string && data.customerIco.size() <= 20
-        && data.customerDic is string && data.customerDic.size() <= 24
-        && data.customerAddress is string && data.customerAddress.size() <= 280
-        && data.issueDate is string && data.issueDate.size() >= 8 && data.issueDate.size() <= 20
-        && data.taxableDate is string && data.taxableDate.size() >= 8 && data.taxableDate.size() <= 20
-        && data.dueDate is string && data.dueDate.size() >= 8 && data.dueDate.size() <= 20
-        && data.paymentMethod in ['bank', 'cash', 'card', 'cod']
-        && data.status in ['draft', 'issued', 'paid', 'cancelled']
-        && data.stockDeducted is bool
-        && data.items is list && data.items.size() >= 1 && data.items.size() <= 50
-        && data.items[0] is map
-        && data.items[0].name is string && data.items[0].name.size() >= 1 && data.items[0].name.size() <= 160
-        && data.subtotal is number && data.subtotal >= 0 && data.subtotal <= 1000000000
-        && data.vatTotal is number && data.vatTotal >= 0 && data.vatTotal <= 1000000000
-        && data.total is number && data.total >= 0 && data.total <= 1000000000
-        && data.note is string && data.note.size() <= 500
-        && data.source in ['web', 'android']
-        && isValidId(data.createdBy)
-        && data.createdByName is string && data.createdByName.size() >= 1 && data.createdByName.size() <= 120
-        && data.paidAt is string && data.paidAt.size() <= 40
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
+      return data.workspaceId == workspaceId &&
+             isValidEmailList(data.memberEmails) &&
+             data.companyId is string && data.companyId.size() >= 1 && data.companyId.size() <= 64 &&
+             data.companyName is string && data.companyName.size() >= 1 && data.companyName.size() <= 160 &&
+             data.companyIco is string && data.companyDic is string &&
+             data.companyAddress is string && data.companyBankAccount is string && data.companyIban is string &&
+             data.invoiceNumber is string && data.invoiceNumber.size() >= 1 && data.invoiceNumber.size() <= 40 &&
+             data.variableSymbol is string &&
+             data.issueDate is string && data.issueDate.size() >= 1 &&
+             data.taxDate is string &&
+             data.dueDate is string && data.dueDate.size() >= 1 &&
+             data.paymentMethod in ['BANK_TRANSFER', 'CASH', 'CARD', 'COD', 'OFFSET'] &&
+             data.status in ['ISSUED', 'PAID', 'CANCELLED'] &&
+             data.clientId is string &&
+             data.clientName is string && data.clientName.size() >= 1 && data.clientName.size() <= 200 &&
+             data.clientIco is string && data.clientDic is string &&
+             data.clientStreet is string && data.clientCity is string && data.clientZip is string &&
+             data.currency is string && data.currency.size() >= 1 && data.currency.size() <= 10 &&
+             data.totalWithoutVat is number &&
+             data.totalVat is number &&
+             data.totalWithVat is number &&
+             data.paidAmount is number && data.paidAmount >= 0 &&
+             data.paidDate is string &&
+             data.matchedTransactionId is string &&
+             data.note is string && data.note.size() <= 500 &&
+             data.deductedFromStock is bool &&
+             data.exportedToPohoda is bool &&
+             isValidInvoiceOptionalFields(data) &&
+             data.items is list && data.items.size() <= 100 &&
+             (data.items.size() == 0 || data.items[0] is map) &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
     }
 
-    // =========================================================================
-    // Validation Blueprints - SkladFaktura Synced Android & Web Schema
-    // =========================================================================
-    function isValidSharedWorkspace(data) {
-      return data.keys().hasAll([
-          'ownerUid', 'ownerEmail', 'name', 'memberEmails', 'adminEmails', 'createdAt', 'updatedAt'
-        ])
-        && data.keys().hasOnly([
-          'ownerUid', 'ownerEmail', 'name', 'memberEmails', 'adminEmails', 'createdAt', 'updatedAt'
-        ])
-        && isValidId(data.ownerUid)
-        && data.ownerEmail is string && data.ownerEmail.size() >= 3 && data.ownerEmail.size() <= 160
-        && data.name is string && data.name.size() >= 1 && data.name.size() <= 160
-        && isValidEmailList(data.memberEmails)
-        && isValidEmailList(data.adminEmails)
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
+    function isValidInvoiceMemberUpdateKeys(changed) {
+      return changed.hasOnly(['status', 'paidAmount', 'paidDate', 'matchedTransactionId', 'updatedAt']) ||
+             changed.hasOnly([
+               'status', 'paidAmount', 'paidDate', 'matchedTransactionId',
+               'paymentMethod', 'dueDate', 'invoiceTemplate', 'exportedToPohoda', 'note', 'updatedAt'
+             ]) ||
+             changed.hasOnly(['exportedToPohoda', 'updatedAt']) ||
+             changed.hasOnly(['invoiceTemplate', 'updatedAt']) ||
+             changed.hasOnly(['reminderCount', 'lastReminderDate', 'updatedAt']) ||
+             changed.hasOnly(['sentAt', 'updatedAt']) ||
+             changed.hasOnly(['clientViewedAt', 'updatedAt']) ||
+             changed.hasOnly(['totalWithoutVat', 'totalVat', 'totalWithVat', 'updatedAt']) ||
+             changed.hasOnly([
+               'companyName', 'companyIco', 'companyDic', 'companyAddress',
+               'companyBankAccount', 'companyIban', 'companyRegistryInfo', 'companyVatPayer',
+               'invoiceNumber', 'variableSymbol', 'constantSymbol', 'specificSymbol', 'orderNumber',
+               'documentType', 'reverseCharge', 'relatedInvoiceNumber', 'recurringInterval',
+               'clientId', 'clientName', 'clientIco', 'clientDic',
+               'clientStreet', 'clientCity', 'clientZip', 'clientEmail',
+               'issueDate', 'taxDate', 'dueDate', 'paymentMethod', 'currency',
+               'exchangeRate', 'documentLanguage', 'paymentLinkUrl',
+               'totalWithoutVat', 'totalVat', 'totalWithVat', 'recyclingFeeTotal', 'exciseTaxAmount',
+               'legalNotice', 'note', 'invoiceTemplate', 'items', 'updatedAt'
+             ]);
     }
 
-    function isValidSharedTeamMember(data, workspaceId) {
-      return data.keys().hasAll([
-          'workspaceId', 'email', 'displayName', 'role', 'memberEmails', 'createdAt', 'updatedAt'
-        ])
-        && data.keys().hasOnly([
-          'workspaceId', 'email', 'displayName', 'role', 'memberEmails', 'createdAt', 'updatedAt'
-        ])
-        && data.workspaceId == workspaceId
-        && data.email is string && data.email.size() >= 3 && data.email.size() <= 160
-        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
-        && data.role in ['OWNER', 'ADMIN', 'MEMBER', 'ACCOUNTANT']
-        && isValidEmailList(data.memberEmails)
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
+    function isValidInvoiceUpdate(data) {
+      return isValidEmailList(data.memberEmails) &&
+             data.status in ['ISSUED', 'PAID', 'CANCELLED'] &&
+             data.invoiceNumber is string && data.invoiceNumber.size() >= 1 && data.invoiceNumber.size() <= 40 &&
+             data.clientName is string && data.clientName.size() >= 1 && data.clientName.size() <= 200 &&
+             data.paymentMethod in ['BANK_TRANSFER', 'CASH', 'CARD', 'COD', 'OFFSET'] &&
+             data.get('documentType', 'INVOICE') in ['INVOICE', 'PROFORMA', 'TAX_RECEIPT', 'CREDIT_NOTE', 'OFFER', 'SIMPLIFIED_RECEIPT'] &&
+             data.get('recurringInterval', 'NONE') in ['NONE', 'MONTHLY', 'QUARTERLY', 'YEARLY'] &&
+             data.get('exchangeRate', 1) is number && data.get('exchangeRate', 1) > 0 &&
+             data.get('documentLanguage', 'CS') in ['CS', 'EN', 'DE', 'SK'] &&
+             data.get('paymentLinkUrl', '') is string && data.get('paymentLinkUrl', '').size() <= 400 &&
+             data.get('sentAt', '') is string &&
+             data.get('clientViewedAt', '') is string &&
+             data.totalWithoutVat is number &&
+             data.totalVat is number &&
+             data.totalWithVat is number &&
+             data.paidAmount is number && data.paidAmount >= 0 &&
+             data.paidDate is string &&
+             data.matchedTransactionId is string &&
+             data.exportedToPohoda is bool &&
+             data.get('invoiceTemplate', 'IOS_GLASS') in ['IOS_GLASS', 'IDOKLAD_PRO', 'MODERN_BANNER', 'CLASSIC', 'MINIMAL', 'EXECUTIVE_SIDEBAR'] &&
+             data.get('recyclingFeeTotal', 0) is number && data.get('recyclingFeeTotal', 0) >= 0 &&
+             data.get('exciseTaxAmount', 0) is number && data.get('exciseTaxAmount', 0) >= 0 &&
+             data.get('companyRegistryInfo', '') is string && data.get('companyRegistryInfo', '').size() <= 300 &&
+             data.get('legalNotice', '') is string && data.get('legalNotice', '').size() <= 1500 &&
+             data.get('reminderCount', 0) is int && data.get('reminderCount', 0) >= 0 && data.get('reminderCount', 0) <= 99 &&
+             data.get('lastReminderDate', '') is string &&
+             data.items is list && data.items.size() <= 100 &&
+             (data.items.size() == 0 || data.items[0] is map) &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
     }
 
-    function isValidSharedCompany(data, workspaceId) {
-      return data.keys().hasAll([
-          'workspaceId', 'memberEmails', 'name', 'ico', 'dic', 'street', 'city', 'zip',
-          'bankName', 'bankAccount', 'iban', 'bic', 'fioApiToken', 'lastBankSyncAt',
-          'email', 'phone', 'invoicePrefix', 'nextInvoiceNumber', 'vatPayer', 'accentIndex',
-          'createdAt', 'updatedAt'
-        ])
-        && data.keys().hasOnly([
-          'workspaceId', 'memberEmails', 'name', 'ico', 'dic', 'street', 'city', 'zip',
-          'bankName', 'bankAccount', 'iban', 'bic', 'fioApiToken', 'lastBankSyncAt',
-          'email', 'phone', 'invoicePrefix', 'nextInvoiceNumber', 'vatPayer', 'accentIndex',
-          'invoiceTemplate', 'createdAt', 'updatedAt'
-        ])
-        && data.workspaceId == workspaceId
-        && isValidEmailList(data.memberEmails)
-        && data.name is string && data.name.size() >= 1 && data.name.size() <= 160
-        && data.ico is string && data.ico.size() <= 20
-        && data.dic is string && data.dic.size() <= 24
-        && data.street is string && data.street.size() <= 200
-        && data.city is string && data.city.size() <= 100
-        && data.zip is string && data.zip.size() <= 20
-        && data.bankName is string && data.bankName.size() <= 100
-        && data.bankAccount is string && data.bankAccount.size() <= 60
-        && data.iban is string && data.iban.size() <= 40
-        && data.bic is string && data.bic.size() <= 20
-        && data.fioApiToken is string && data.fioApiToken.size() <= 200
-        && data.lastBankSyncAt is string && data.lastBankSyncAt.size() <= 60
-        && data.email is string && data.email.size() <= 160
-        && data.phone is string && data.phone.size() <= 40
-        && data.invoicePrefix is string && data.invoicePrefix.size() <= 20
-        && data.nextInvoiceNumber is number && data.nextInvoiceNumber >= 1 && data.nextInvoiceNumber <= 9999999
-        && data.vatPayer is bool
-        && data.accentIndex is number && data.accentIndex >= 0 && data.accentIndex <= 20
-        && (!('invoiceTemplate' in data) || (data.invoiceTemplate is string && data.invoiceTemplate.size() <= 40))
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
+    function isValidBankTransaction(data, workspaceId) {
+      return data.workspaceId == workspaceId &&
+             isValidEmailList(data.memberEmails) &&
+             isValidStr(data.companyId, 1, 64) &&
+             isValidStr(data.externalId, 1, 100) &&
+             isValidStr(data.date, 1, 20) &&
+             isNum(data.amount) &&
+             isValidStr(data.currency, 1, 10) &&
+             isValidStr(data.variableSymbol, 0, 30) &&
+             isValidStr(data.counterpartyName, 0, 200) &&
+             isValidStr(data.counterpartyAccount, 0, 60) &&
+             isValidStr(data.message, 0, 300) &&
+             isValidStr(data.matchedInvoiceId, 0, 80) &&
+             isValidStr(data.matchedInvoiceNumber, 0, 40) &&
+             data.get('matchedExpenseId', '') is string && data.get('matchedExpenseId', '').size() <= 80 &&
+             data.get('matchedExpenseNumber', '') is string && data.get('matchedExpenseNumber', '').size() <= 60 &&
+             data.matchStatus in ['UNMATCHED', 'MATCHED', 'IGNORED'] &&
+             data.source in ['FIO_API', 'GPC_IMPORT', 'CSV_IMPORT', 'MT940_IMPORT', 'CAMT053_IMPORT', 'GATEWAY_CSV', 'EMAIL_AVISO', 'MANUAL'] &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
     }
 
-    function isValidSharedWarehouse(data, workspaceId) {
-      return data.keys().hasAll([
-          'workspaceId', 'memberEmails', 'name', 'code', 'shared', 'ownerCompanyId', 'location',
-          'createdAt', 'updatedAt'
-        ])
-        && data.keys().hasOnly([
-          'workspaceId', 'memberEmails', 'name', 'code', 'shared', 'ownerCompanyId', 'location',
-          'createdAt', 'updatedAt'
-        ])
-        && data.workspaceId == workspaceId
-        && isValidEmailList(data.memberEmails)
-        && data.name is string && data.name.size() >= 1 && data.name.size() <= 140
-        && data.code is string && data.code.size() <= 40
-        && data.shared is bool
-        && data.ownerCompanyId is string && data.ownerCompanyId.size() <= 128
-        && data.location is string && data.location.size() <= 200
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
+    function isValidExpense(data, workspaceId) {
+      return data.workspaceId == workspaceId &&
+             isValidEmailList(data.memberEmails) &&
+             isValidStr(data.companyId, 1, 64) &&
+             data.documentType in ['RECEIVED_INVOICE', 'RECEIPT', 'PROFORMA', 'CREDIT_NOTE', 'OTHER'] &&
+             data.category in ['ZBOZI', 'NAJEM', 'ENERGIE', 'SLUZBY', 'MARKETING', 'DOPRAVA', 'PHM', 'IT_TELEKOM', 'POPLATKY', 'MZDY', 'OSTATNI'] &&
+             isValidStr(data.documentNumber, 1, 80) &&
+             optStr(data.variableSymbol, 30) &&
+             isValidStr(data.supplierName, 1, 200) &&
+             optStr(data.supplierIco, 20) &&
+             optStr(data.supplierDic, 25) &&
+             optStr(data.supplierBankAccount, 50) &&
+             optStr(data.issueDate, 20) &&
+             optStr(data.taxDate, 20) &&
+             optStr(data.dueDate, 20) &&
+             data.paymentMethod in ['BANK_TRANSFER', 'CASH', 'CARD'] &&
+             data.status in ['UNPAID', 'PAID', 'CANCELLED'] &&
+             isValidStr(data.currency, 1, 10) &&
+             isNum(data.exchangeRate) && data.exchangeRate > 0 &&
+             isNum(data.amountWithoutVat) &&
+             data.vatRate is int && data.vatRate >= 0 && data.vatRate <= 30 &&
+             isNum(data.vatAmount) &&
+             isNum(data.totalWithVat) &&
+             isNum(data.get('base21', 0)) &&
+             isNum(data.get('vat21', 0)) &&
+             isNum(data.get('base12', 0)) &&
+             isNum(data.get('vat12', 0)) &&
+             isNum(data.get('base0', 0)) &&
+             data.get('reverseCharge', false) is bool &&
+             data.get('deductibleVat', true) is bool &&
+             optStr(data.get('paidDate', ''), 20) &&
+             optStr(data.get('matchedTransactionId', ''), 80) &&
+             optStr(data.get('description', ''), 300) &&
+             optStr(data.get('note', ''), 500) &&
+             optStr(data.get('sourceFileName', ''), 200) &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
     }
 
-    function isValidSharedInventoryItem(data, workspaceId) {
-      return data.keys().hasAll([
-          'workspaceId', 'memberEmails', 'sku', 'name', 'ean', 'category', 'unit', 'quantity',
-          'minQuantity', 'purchasePrice', 'salePrice', 'vatRate', 'warehouseId', 'supplierName',
-          'notes', 'createdAt', 'updatedAt'
-        ])
-        && data.keys().hasOnly([
-          'workspaceId', 'memberEmails', 'sku', 'name', 'ean', 'category', 'unit', 'quantity',
-          'minQuantity', 'purchasePrice', 'salePrice', 'vatRate', 'warehouseId', 'supplierName',
-          'notes', 'createdAt', 'updatedAt'
-        ])
-        && data.workspaceId == workspaceId
-        && isValidEmailList(data.memberEmails)
-        && data.sku is string && data.sku.size() <= 80
-        && data.name is string && data.name.size() >= 1 && data.name.size() <= 240
-        && data.ean is string && data.ean.size() <= 60
-        && data.category is string && data.category.size() <= 120
-        && data.unit is string && data.unit.size() >= 1 && data.unit.size() <= 24
-        && data.quantity is number && data.quantity >= -10000000 && data.quantity <= 100000000
-        && data.minQuantity is number && data.minQuantity >= 0 && data.minQuantity <= 100000000
-        && data.purchasePrice is number && data.purchasePrice >= 0 && data.purchasePrice <= 1000000000
-        && data.salePrice is number && data.salePrice >= 0 && data.salePrice <= 1000000000
-        && data.vatRate is number && data.vatRate >= 0 && data.vatRate <= 35
-        && data.warehouseId is string && data.warehouseId.size() >= 1 && data.warehouseId.size() <= 128
-        && data.supplierName is string && data.supplierName.size() <= 200
-        && data.notes is string && data.notes.size() <= 1000
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
+    function isValidReceivedInvoice(data, workspaceId) {
+      return data.workspaceId == workspaceId &&
+             isValidEmailList(data.memberEmails) &&
+             data.companyId is string && data.companyId.size() >= 1 && data.companyId.size() <= 64 &&
+             data.supplierName is string && data.supplierName.size() >= 1 && data.supplierName.size() <= 200 &&
+             data.supplierIco is string && data.supplierDic is string &&
+             data.supplierBankAccount is string &&
+             data.invoiceNumber is string && data.invoiceNumber.size() >= 1 && data.invoiceNumber.size() <= 60 &&
+             data.variableSymbol is string &&
+             data.issueDate is string && data.taxDate is string && data.dueDate is string &&
+             data.category in ['GOODS', 'SERVICES', 'RENT', 'ENERGY', 'TRANSPORT', 'MARKETING', 'OTHER'] &&
+             data.currency is string && data.currency.size() >= 1 && data.currency.size() <= 10 &&
+             data.exchangeRate is number && data.exchangeRate > 0 &&
+             data.totalWithoutVat is number && data.vatRate is int &&
+             data.totalVat is number && data.totalWithVat is number &&
+             data.status in ['UNPAID', 'PAID'] &&
+             data.paidDate is string &&
+             data.note is string && data.note.size() <= 500 &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
     }
 
-    function isValidSharedStockMovement(data, workspaceId) {
-      return data.keys().hasAll([
-          'workspaceId', 'memberEmails', 'itemId', 'itemName', 'itemSku', 'warehouseId',
-          'companyId', 'movementType', 'quantityDelta', 'unit', 'unitPrice',
-          'documentRef', 'note', 'createdAt'
-        ])
-        && data.keys().hasOnly([
-          'workspaceId', 'memberEmails', 'itemId', 'itemName', 'itemSku', 'warehouseId',
-          'companyId', 'movementType', 'quantityDelta', 'unit', 'unitPrice',
-          'documentRef', 'note', 'createdAt'
-        ])
-        && data.workspaceId == workspaceId
-        && isValidEmailList(data.memberEmails)
-        && data.itemId is string && data.itemId.size() >= 1 && data.itemId.size() <= 128
-        && data.itemName is string && data.itemName.size() >= 1 && data.itemName.size() <= 240
-        && data.itemSku is string && data.itemSku.size() <= 80
-        && data.warehouseId is string && data.warehouseId.size() >= 1 && data.warehouseId.size() <= 128
-        && data.companyId is string && data.companyId.size() <= 128
-        && data.movementType in ['RECEIPT', 'ISSUE', 'ADJUSTMENT']
-        && data.quantityDelta is number && data.quantityDelta >= -10000000 && data.quantityDelta <= 10000000
-        && data.unit is string && data.unit.size() >= 1 && data.unit.size() <= 24
-        && data.unitPrice is number && data.unitPrice >= 0 && data.unitPrice <= 1000000000
-        && data.documentRef is string && data.documentRef.size() <= 160
-        && data.note is string && data.note.size() <= 600
-        && data.createdAt is timestamp;
+    function isValidStockReceipt(data, workspaceId) {
+      return data.workspaceId == workspaceId &&
+             isValidEmailList(data.memberEmails) &&
+             isValidStr(data.companyId, 1, 64) &&
+             isValidStr(data.warehouseId, 1, 64) &&
+             isValidStr(data.documentNumber, 0, 100) &&
+             isValidStr(data.documentType, 1, 60) &&
+             isValidStr(data.supplierName, 0, 200) &&
+             isValidStr(data.supplierIco, 0, 20) &&
+             isValidStr(data.extractionSource, 0, 120) &&
+             isValidStr(data.currency, 1, 10) &&
+             isNum(data.exchangeRate) && data.exchangeRate > 0 &&
+             isNum(data.totalPurchaseCzk) && data.totalPurchaseCzk >= 0 &&
+             data.itemCount is int && data.itemCount >= 0 && data.itemCount <= 500 &&
+             isValidStr(data.fileName, 0, 200) &&
+             isValidStr(data.mimeType, 0, 100) &&
+             data.fileSizeBytes is int && data.fileSizeBytes >= 0 &&
+             data.attachmentBase64 is string && data.attachmentBase64.size() <= 480000 &&
+             data.rawOcrText is string && data.rawOcrText.size() <= 20000 &&
+             isValidStr(data.note, 0, 500) &&
+             data.items is list && data.items.size() <= 250 &&
+             (data.items.size() == 0 || data.items[0] is map) &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
     }
 
-    function isValidSharedClient(data, workspaceId) {
-      return data.keys().hasAll([
-          'workspaceId', 'memberEmails', 'name', 'ico', 'dic', 'street', 'city', 'zip',
-          'country', 'email', 'phone', 'bankAccount', 'notes', 'createdAt', 'updatedAt'
-        ])
-        && data.keys().hasOnly([
-          'workspaceId', 'memberEmails', 'name', 'ico', 'dic', 'street', 'city', 'zip',
-          'country', 'email', 'phone', 'bankAccount', 'notes', 'createdAt', 'updatedAt'
-        ])
-        && data.workspaceId == workspaceId
-        && isValidEmailList(data.memberEmails)
-        && data.name is string && data.name.size() >= 1 && data.name.size() <= 200
-        && data.ico is string && data.ico.size() <= 20
-        && data.dic is string && data.dic.size() <= 24
-        && data.street is string && data.street.size() <= 200
-        && data.city is string && data.city.size() <= 120
-        && data.zip is string && data.zip.size() <= 20
-        && data.country is string && data.country.size() <= 80
-        && data.email is string && data.email.size() <= 160
-        && data.phone is string && data.phone.size() <= 40
-        && data.bankAccount is string && data.bankAccount.size() <= 60
-        && data.notes is string && data.notes.size() <= 1000
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
+    function isValidCashDocument(data, workspaceId) {
+      return data.workspaceId == workspaceId &&
+             isValidEmailList(data.memberEmails) &&
+             data.companyId is string && data.companyId.size() >= 1 && data.companyId.size() <= 64 &&
+             data.documentNumber is string && data.documentNumber.size() >= 1 && data.documentNumber.size() <= 40 &&
+             data.docKind in ['PPD', 'VPD', 'RECEIPT'] &&
+             data.date is string && data.date.size() >= 1 &&
+             data.counterpartyName is string && data.counterpartyName.size() >= 1 && data.counterpartyName.size() <= 200 &&
+             data.counterpartyIco is string &&
+             data.purpose is string && data.purpose.size() <= 300 &&
+             data.relatedInvoiceNumber is string &&
+             data.currency is string && data.currency.size() >= 1 && data.currency.size() <= 10 &&
+             data.amountWithoutVat is number && data.vatRate is int &&
+             data.vatAmount is number && data.amountWithVat is number &&
+             data.note is string && data.note.size() <= 500 &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
     }
 
-    function isValidSharedInvoice(data, workspaceId) {
-      return data.keys().hasAll([
-          'workspaceId', 'memberEmails', 'companyId', 'companyName', 'companyIco', 'companyDic',
-          'companyAddress', 'companyBankAccount', 'companyIban', 'invoiceNumber',
-          'variableSymbol', 'issueDate', 'taxDate', 'dueDate', 'paymentMethod', 'status',
-          'clientId', 'clientName', 'clientIco', 'clientDic', 'clientStreet', 'clientCity',
-          'clientZip', 'currency', 'totalWithoutVat', 'totalVat', 'totalWithVat',
-          'paidAmount', 'paidDate', 'matchedTransactionId', 'note', 'deductedFromStock',
-          'exportedToPohoda', 'items', 'createdAt', 'updatedAt'
-        ])
-        && data.keys().hasOnly([
-          'workspaceId', 'memberEmails', 'companyId', 'companyName', 'companyIco', 'companyDic',
-          'companyAddress', 'companyBankAccount', 'companyIban', 'invoiceNumber',
-          'variableSymbol', 'documentType', 'reverseCharge', 'relatedInvoiceNumber',
-          'recurringInterval', 'reminderCount', 'lastReminderDate', 'clientEmail',
-          'issueDate', 'taxDate', 'dueDate', 'paymentMethod', 'status',
-          'clientId', 'clientName', 'clientIco', 'clientDic', 'clientStreet', 'clientCity',
-          'clientZip', 'currency', 'exchangeRate', 'legalNotice', 'sentAt',
-          'totalWithoutVat', 'totalVat', 'totalWithVat', 'paidAmount', 'paidDate',
-          'matchedTransactionId', 'introText', 'note', 'deductedFromStock', 'exportedToPohoda',
-          'invoiceTemplate', 'items', 'createdAt', 'updatedAt'
-        ])
-        && data.workspaceId == workspaceId
-        && isValidEmailList(data.memberEmails)
-        && data.companyId is string && data.companyId.size() >= 1 && data.companyId.size() <= 128
-        && data.companyName is string && data.companyName.size() <= 200
-        && data.companyIco is string && data.companyIco.size() <= 20
-        && data.companyDic is string && data.companyDic.size() <= 24
-        && data.companyAddress is string && data.companyAddress.size() <= 300
-        && data.companyBankAccount is string && data.companyBankAccount.size() <= 60
-        && data.companyIban is string && data.companyIban.size() <= 40
-        && data.invoiceNumber is string && data.invoiceNumber.size() >= 1 && data.invoiceNumber.size() <= 60
-        && data.variableSymbol is string && data.variableSymbol.size() <= 30
-        && data.issueDate is string && data.issueDate.size() <= 24
-        && data.taxDate is string && data.taxDate.size() <= 24
-        && data.dueDate is string && data.dueDate.size() <= 24
-        && data.paymentMethod in ['BANK_TRANSFER', 'CASH', 'CARD']
-        && data.status in ['ISSUED', 'PAID', 'CANCELLED']
-        && data.clientId is string && data.clientId.size() <= 128
-        && data.clientName is string && data.clientName.size() <= 200
-        && data.clientIco is string && data.clientIco.size() <= 20
-        && data.clientDic is string && data.clientDic.size() <= 24
-        && data.clientStreet is string && data.clientStreet.size() <= 200
-        && data.clientCity is string && data.clientCity.size() <= 120
-        && data.clientZip is string && data.clientZip.size() <= 20
-        && data.currency is string && data.currency.size() >= 1 && data.currency.size() <= 10
-        && data.totalWithoutVat is number && data.totalWithoutVat >= -1000000000 && data.totalWithoutVat <= 1000000000
-        && data.totalVat is number && data.totalVat >= -1000000000 && data.totalVat <= 1000000000
-        && data.totalWithVat is number && data.totalWithVat >= -1000000000 && data.totalWithVat <= 1000000000
-        && data.paidAmount is number && data.paidAmount >= -1000000000 && data.paidAmount <= 1000000000
-        && data.paidDate is string && data.paidDate.size() <= 30
-        && data.matchedTransactionId is string && data.matchedTransactionId.size() <= 128
-        && data.note is string && data.note.size() <= 1000
-        && data.deductedFromStock is bool
-        && data.exportedToPohoda is bool
-        && data.items is list && data.items.size() >= 1 && data.items.size() <= 200
-        && data.items[0] is map
-        && (!('documentType' in data) || (data.documentType is string && data.documentType.size() <= 30))
-        && (!('reverseCharge' in data) || data.reverseCharge is bool)
-        && (!('relatedInvoiceNumber' in data) || (data.relatedInvoiceNumber is string && data.relatedInvoiceNumber.size() <= 60))
-        && (!('recurringInterval' in data) || (data.recurringInterval is string && data.recurringInterval.size() <= 20))
-        && (!('reminderCount' in data) || data.reminderCount is number)
-        && (!('lastReminderDate' in data) || (data.lastReminderDate is string && data.lastReminderDate.size() <= 30))
-        && (!('clientEmail' in data) || (data.clientEmail is string && data.clientEmail.size() <= 160))
-        && (!('exchangeRate' in data) || data.exchangeRate is number)
-        && (!('legalNotice' in data) || (data.legalNotice is string && data.legalNotice.size() <= 600))
-        && (!('sentAt' in data) || (data.sentAt is string && data.sentAt.size() <= 40))
-        && (!('invoiceTemplate' in data) || (data.invoiceTemplate is string && data.invoiceTemplate.size() <= 40))
-        && (!('introText' in data) || (data.introText is string && data.introText.size() <= 500))
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
+    // --- B2B CATALOG SYNC (Collection-group & direct inventory read for verified primary admin) ---
+    match /{path=**}/inventory/{itemId} {
+      allow read: if isPrimaryAdmin();
     }
 
-    function isValidSharedBankTransaction(data, workspaceId) {
-      return data.keys().hasAll([
-          'workspaceId', 'memberEmails', 'companyId', 'externalId', 'date', 'amount',
-          'currency', 'variableSymbol', 'counterpartyName', 'counterpartyAccount',
-          'message', 'matchedInvoiceId', 'matchedInvoiceNumber', 'matchStatus',
-          'source', 'createdAt', 'updatedAt'
-        ])
-        && data.keys().hasOnly([
-          'workspaceId', 'memberEmails', 'companyId', 'externalId', 'date', 'amount',
-          'currency', 'variableSymbol', 'counterpartyName', 'counterpartyAccount',
-          'message', 'matchedInvoiceId', 'matchedInvoiceNumber', 'matchStatus',
-          'source', 'createdAt', 'updatedAt'
-        ])
-        && data.workspaceId == workspaceId
-        && isValidEmailList(data.memberEmails)
-        && data.companyId is string && data.companyId.size() >= 1 && data.companyId.size() <= 128
-        && data.externalId is string && data.externalId.size() <= 128
-        && data.date is string && data.date.size() <= 30
-        && data.amount is number && data.amount >= -1000000000 && data.amount <= 1000000000
-        && data.currency is string && data.currency.size() >= 1 && data.currency.size() <= 10
-        && data.variableSymbol is string && data.variableSymbol.size() <= 30
-        && data.counterpartyName is string && data.counterpartyName.size() <= 200
-        && data.counterpartyAccount is string && data.counterpartyAccount.size() <= 80
-        && data.message is string && data.message.size() <= 600
-        && data.matchedInvoiceId is string && data.matchedInvoiceId.size() <= 128
-        && data.matchedInvoiceNumber is string && data.matchedInvoiceNumber.size() <= 60
-        && data.matchStatus in ['UNMATCHED', 'MATCHED', 'IGNORED']
-        && data.source in ['FIO_API', 'GPC_IMPORT', 'CSV_IMPORT', 'MANUAL']
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
-    }
+    // --- SHARED WORKSPACES ---
 
-    function isValidSharedExpense(data, workspaceId) {
-      return data.keys().hasAll([
-          'workspaceId', 'memberEmails', 'companyId', 'documentType', 'category',
-          'documentNumber', 'variableSymbol', 'supplierName', 'supplierIco', 'supplierDic',
-          'supplierBankAccount', 'issueDate', 'taxDate', 'dueDate', 'paymentMethod',
-          'status', 'currency', 'exchangeRate', 'amountWithoutVat', 'vatRate',
-          'vatAmount', 'totalWithVat', 'deductibleVat', 'paidDate', 'matchedTransactionId',
-          'description', 'note', 'createdAt', 'updatedAt'
-        ])
-        && data.keys().hasOnly([
-          'workspaceId', 'memberEmails', 'companyId', 'documentType', 'category',
-          'documentNumber', 'variableSymbol', 'supplierName', 'supplierIco', 'supplierDic',
-          'supplierBankAccount', 'issueDate', 'taxDate', 'dueDate', 'paymentMethod',
-          'status', 'currency', 'exchangeRate', 'amountWithoutVat', 'vatRate',
-          'vatAmount', 'totalWithVat', 'base21', 'vat21', 'base12', 'vat12', 'base0',
-          'reverseCharge', 'deductibleVat', 'paidDate', 'matchedTransactionId',
-          'description', 'note', 'sourceFileName', 'createdAt', 'updatedAt'
-        ])
-        && data.workspaceId == workspaceId
-        && isValidEmailList(data.memberEmails)
-        && data.companyId is string && data.companyId.size() >= 1 && data.companyId.size() <= 128
-        && data.documentType in ['RECEIVED_INVOICE', 'RECEIPT', 'PROFORMA', 'CREDIT_NOTE', 'OTHER']
-        && data.category is string && data.category.size() >= 1 && data.category.size() <= 40
-        && data.documentNumber is string && data.documentNumber.size() <= 80
-        && data.variableSymbol is string && data.variableSymbol.size() <= 30
-        && data.supplierName is string && data.supplierName.size() >= 1 && data.supplierName.size() <= 200
-        && data.supplierIco is string && data.supplierIco.size() <= 24
-        && data.supplierDic is string && data.supplierDic.size() <= 24
-        && data.supplierBankAccount is string && data.supplierBankAccount.size() <= 80
-        && data.issueDate is string && data.issueDate.size() <= 24
-        && data.taxDate is string && data.taxDate.size() <= 24
-        && data.dueDate is string && data.dueDate.size() <= 24
-        && data.paymentMethod in ['BANK_TRANSFER', 'CASH', 'CARD']
-        && data.status in ['UNPAID', 'PAID', 'CANCELLED']
-        && data.currency is string && data.currency.size() >= 1 && data.currency.size() <= 10
-        && data.exchangeRate is number && data.exchangeRate > 0 && data.exchangeRate <= 10000
-        && data.amountWithoutVat is number && data.amountWithoutVat >= -1000000000 && data.amountWithoutVat <= 1000000000
-        && data.vatRate is number && data.vatRate >= 0 && data.vatRate <= 35
-        && data.vatAmount is number && data.vatAmount >= -1000000000 && data.vatAmount <= 1000000000
-        && data.totalWithVat is number && data.totalWithVat >= -1000000000 && data.totalWithVat <= 1000000000
-        && (!('base21' in data) || data.base21 is number)
-        && (!('vat21' in data) || data.vat21 is number)
-        && (!('base12' in data) || data.base12 is number)
-        && (!('vat12' in data) || data.vat12 is number)
-        && (!('base0' in data) || data.base0 is number)
-        && (!('reverseCharge' in data) || data.reverseCharge is bool)
-        && data.deductibleVat is bool
-        && data.paidDate is string && data.paidDate.size() <= 30
-        && data.matchedTransactionId is string && data.matchedTransactionId.size() <= 128
-        && data.description is string && data.description.size() <= 300
-        && data.note is string && data.note.size() <= 600
-        && (!('sourceFileName' in data) || (data.sourceFileName is string && data.sourceFileName.size() <= 200))
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
-    }
-
-    // =========================================================================
-    // 1. Private User Profiles (/users/{userId}) - Strict PII Isolation
-    // =========================================================================
-    match /users/{userId} {
-      allow get: if isAdmin() || (isValidId(userId) && isOwner(userId));
-      allow list: if isAdmin();
-
-      allow create: if isAdmin() || (isVerified()
-        && isValidId(userId)
-        && isOwner(userId)
-        && isValidUserProfile(incoming(), userId)
-        && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time);
-
-      allow update: if isAdmin() || (isVerified()
-        && isValidId(userId)
-        && isValidUserProfile(incoming(), userId)
-        && incoming().uid == existing().uid
-        && incoming().createdAt == existing().createdAt
-        && incoming().updatedAt == request.time
-        && isOwner(userId)
-        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'activeWorkspaceId', 'workspaceIds', 'updatedAt']));
-
-      allow delete: if isAdmin();
-    }
-
-    // =========================================================================
-    // 2. Invite Codes (/inviteCodes/{code}) - Single-Document Lookup Only
-    // =========================================================================
-    match /inviteCodes/{code} {
-      allow get: if isAdmin() || (isVerified() && isValidInviteCodeStr(code));
-      allow list: if isAdmin();
-
-      allow create: if isAdmin() || (isVerified()
-        && isValidInviteCodeStr(code)
-        && isValidInviteCode(incoming(), code)
-        && incoming().createdBy == request.auth.uid
-        && incoming().createdAt == request.time
-        && (
-          isWorkspaceOwner(incoming().workspaceId) ||
-          getAfter(/databases/$(database)/documents/workspaces/$(incoming().workspaceId)).data.ownerId == request.auth.uid
-        ));
-
-      allow update: if isAdmin() || (isVerified()
-        && isValidInviteCodeStr(code)
-        && isValidInviteCode(incoming(), code)
-        && incoming().code == existing().code
-        && incoming().workspaceId == existing().workspaceId
-        && incoming().createdBy == existing().createdBy
-        && incoming().createdAt == existing().createdAt
-        && isWorkspaceOwner(existing().workspaceId)
-        && incoming().diff(existing()).affectedKeys().hasOnly(['active', 'workspaceName']));
-
-      allow delete: if isAdmin() || (isVerified() && isValidInviteCodeStr(code) && isWorkspaceOwner(existing().workspaceId));
-    }
-
-    // =========================================================================
-    // 3. Shared Workspaces (/workspaces/{workspaceId})
-    // =========================================================================
     match /workspaces/{workspaceId} {
-      allow get: if isAdmin()
-        || (isValidId(workspaceId) && hasVerifiedEmail() && resource.data.memberEmails is list && userEmail() in resource.data.memberEmails)
-        || (isValidId(workspaceId) && isWorkspaceMember(workspaceId));
+      allow get: if isPrimaryAdmin() || (hasVerifiedEmail() && isValidId(workspaceId) && userEmail() in existing().memberEmails);
+      allow list: if isPrimaryAdmin() || (hasVerifiedEmail() && userEmail() in existing().memberEmails);
 
-      allow list: if isAdmin()
-        || (hasVerifiedEmail() && resource.data.memberEmails is list && userEmail() in resource.data.memberEmails);
+      allow create: if hasVerifiedEmail() &&
+                       isValidId(workspaceId) &&
+                       incoming().ownerUid == request.auth.uid &&
+                       incoming().ownerEmail == userEmail() &&
+                       incoming().keys().hasAll([
+                         'ownerUid', 'ownerEmail', 'name', 'memberEmails', 'adminEmails', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'ownerUid', 'ownerEmail', 'name', 'memberEmails', 'adminEmails', 'accountantEmails', 'createdAt', 'updatedAt'
+                       ]) &&
+                       isValidWorkspace(incoming());
 
-      allow create: if isAdmin()
-        || (hasVerifiedEmail()
-          && isValidId(workspaceId)
-          && isValidSharedWorkspace(incoming())
-          && incoming().ownerUid == request.auth.uid
-          && incoming().ownerEmail == userEmail()
-          && userEmail() in incoming().memberEmails
-          && userEmail() in incoming().adminEmails
-          && incoming().createdAt == request.time
-          && incoming().updatedAt == request.time)
-        || (isVerified()
-          && isValidId(workspaceId)
-          && isValidWorkspace(incoming())
-          && incoming().ownerId == request.auth.uid
-          && incoming().createdAt == request.time
-          && incoming().updatedAt == request.time
-          && existsAfter(/databases/$(database)/documents/workspaces/$(workspaceId)/members/$(request.auth.uid)));
+      allow update: if hasVerifiedEmail() &&
+                       isValidId(workspaceId) &&
+                       isValidWorkspace(incoming()) &&
+                       userEmail() in existing().adminEmails &&
+                       incoming().ownerUid == existing().ownerUid &&
+                       incoming().ownerEmail == existing().ownerEmail &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'name', 'memberEmails', 'adminEmails', 'accountantEmails', 'updatedAt'
+                       ]);
 
-      allow update: if isAdmin()
-        || (hasVerifiedEmail()
-          && isValidId(workspaceId)
-          && isValidSharedWorkspace(incoming())
-          && incoming().ownerUid == existing().ownerUid
-          && incoming().ownerEmail == existing().ownerEmail
-          && incoming().createdAt == existing().createdAt
-          && incoming().updatedAt == request.time
-          && existing().adminEmails is list
-          && userEmail() in existing().adminEmails
-          && existing().ownerEmail in incoming().memberEmails
-          && existing().ownerEmail in incoming().adminEmails
-          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'memberEmails', 'adminEmails', 'updatedAt']))
-        || (isVerified()
-          && isValidId(workspaceId)
-          && isValidWorkspace(incoming())
-          && incoming().ownerId == existing().ownerId
-          && incoming().createdAt == existing().createdAt
-          && incoming().updatedAt == request.time
-          && (
-            (isWorkspaceOwner(workspaceId) && incoming().diff(existing()).affectedKeys().hasOnly([
-              'name', 'ico', 'dic', 'isVatPayer', 'address', 'city', 'zip', 'email', 'phone',
-              'bankAccount', 'iban', 'defaultVatRate', 'invoicePrefix', 'nextInvoiceNumber',
-              'inviteCode', 'updatedAt'
-            ])) ||
-            (isWorkspaceMember(workspaceId)
-              && incoming().nextInvoiceNumber == existing().nextInvoiceNumber + 1
-              && incoming().diff(existing()).affectedKeys().hasOnly(['nextInvoiceNumber', 'updatedAt']))
-          ));
+      allow delete: if hasVerifiedEmail() && isValidId(workspaceId) && existing().ownerUid == request.auth.uid;
 
-      allow delete: if isAdmin() || (isVerified() && isValidId(workspaceId) && isWorkspaceOwner(workspaceId));
-
-      // -----------------------------------------------------------------------
-      // 3a. Legacy Team Members (/workspaces/{workspaceId}/members/{memberId})
-      // -----------------------------------------------------------------------
-      match /members/{memberId} {
-        allow get: if isAdmin() || (isValidId(workspaceId) && isValidId(memberId) && isWorkspaceMember(workspaceId));
-        allow list: if isAdmin() || (isValidId(workspaceId) && resource.data.workspaceId == workspaceId && isWorkspaceMember(workspaceId));
-
-        allow create: if isAdmin() || (isVerified()
-          && isValidId(workspaceId)
-          && isValidId(memberId)
-          && isValidMember(incoming(), workspaceId, memberId)
-          && incoming().joinedAt == request.time
-          && (
-            (memberId == request.auth.uid
-              && incoming().role == 'owner'
-              && getAfter(/databases/$(database)/documents/workspaces/$(workspaceId)).data.ownerId == request.auth.uid) ||
-            (memberId == request.auth.uid
-              && incoming().role == 'warehouse'
-              && isValidInviteCodeStr(incoming().inviteCodeUsed)
-              && get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.inviteCode == incoming().inviteCodeUsed)
-          ));
-
-        allow update: if isAdmin() || (isVerified()
-          && isValidId(workspaceId)
-          && isValidId(memberId)
-          && isValidMember(incoming(), workspaceId, memberId)
-          && incoming().uid == existing().uid
-          && incoming().workspaceId == existing().workspaceId
-          && incoming().joinedAt == existing().joinedAt
-          && incoming().inviteCodeUsed == existing().inviteCodeUsed
-          && (
-            (isWorkspaceOwner(workspaceId)
-              && memberId != request.auth.uid
-              && incoming().role in ['manager', 'warehouse']
-              && incoming().diff(existing()).affectedKeys().hasOnly(['role'])) ||
-            (memberId == request.auth.uid
-              && isWorkspaceMember(workspaceId)
-              && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email']))
-          ));
-
-        allow delete: if isAdmin() || (isVerified()
-          && isValidId(workspaceId)
-          && isValidId(memberId)
-          && (
-            (isWorkspaceOwner(workspaceId) && memberId != request.auth.uid) ||
-            (memberId == request.auth.uid && existing().role != 'owner')
-          ));
-      }
-
-      // -----------------------------------------------------------------------
-      // 3b. Legacy Products (/workspaces/{workspaceId}/products/{productId})
-      // -----------------------------------------------------------------------
-      match /products/{productId} {
-        allow get: if isAdmin() || (isValidId(workspaceId) && isValidId(productId) && isWorkspaceMember(workspaceId));
-        allow list: if isAdmin() || (isValidId(workspaceId) && resource.data.workspaceId == workspaceId && isWorkspaceMember(workspaceId));
-
-        allow create: if isAdmin() || (isVerified()
-          && isValidId(workspaceId)
-          && isValidId(productId)
-          && isValidProduct(incoming(), workspaceId)
-          && incoming().createdBy == request.auth.uid
-          && incoming().createdAt == request.time
-          && incoming().updatedAt == request.time
-          && isWorkspaceMember(workspaceId));
-
-        allow update: if isAdmin() || (isVerified()
-          && isValidId(workspaceId)
-          && isValidId(productId)
-          && isValidProduct(incoming(), workspaceId)
-          && incoming().workspaceId == existing().workspaceId
-          && incoming().createdBy == existing().createdBy
-          && incoming().createdAt == existing().createdAt
-          && incoming().updatedAt == request.time
-          && (
-            (isWorkspaceManagerOrOwner(workspaceId) && incoming().diff(existing()).affectedKeys().hasOnly([
-              'sku', 'ean', 'name', 'category', 'unit', 'quantity', 'minStock',
-              'purchasePrice', 'salePrice', 'vatRate', 'location', 'note', 'updatedBy', 'updatedAt'
-            ])) ||
-            (isWorkspaceMember(workspaceId) && incoming().diff(existing()).affectedKeys().hasOnly([
-              'quantity', 'location', 'note', 'updatedBy', 'updatedAt'
-            ]))
-          ));
-
-        allow delete: if isAdmin() || (isVerified()
-          && isValidId(workspaceId)
-          && isValidId(productId)
-          && isWorkspaceManagerOrOwner(workspaceId));
-      }
-
-      // -----------------------------------------------------------------------
-      // 3c. Legacy Movements (/workspaces/{workspaceId}/movements/{movementId})
-      // -----------------------------------------------------------------------
-      match /movements/{movementId} {
-        allow get: if isAdmin() || (isValidId(workspaceId) && isValidId(movementId) && isWorkspaceMember(workspaceId));
-        allow list: if isAdmin() || (isValidId(workspaceId) && resource.data.workspaceId == workspaceId && isWorkspaceMember(workspaceId));
-
-        allow create: if isAdmin() || (isVerified()
-          && isValidId(workspaceId)
-          && isValidId(movementId)
-          && isValidMovement(incoming(), workspaceId)
-          && incoming().createdAt == request.time
-          && existsAfter(/databases/$(database)/documents/workspaces/$(workspaceId)/products/$(incoming().productId))
-          && isWorkspaceMember(workspaceId));
-
-        allow update: if isAdmin();
-        allow delete: if isAdmin();
-      }
-
-      // -----------------------------------------------------------------------
-      // 3d. Legacy Customers (/workspaces/{workspaceId}/customers/{customerId})
-      // -----------------------------------------------------------------------
-      match /customers/{customerId} {
-        allow get: if isAdmin() || (isValidId(workspaceId) && isValidId(customerId) && isWorkspaceMember(workspaceId));
-        allow list: if isAdmin() || (isValidId(workspaceId) && resource.data.workspaceId == workspaceId && isWorkspaceMember(workspaceId));
-
-        allow create: if isAdmin() || (isVerified()
-          && isValidId(workspaceId)
-          && isValidId(customerId)
-          && isValidCustomer(incoming(), workspaceId)
-          && incoming().createdBy == request.auth.uid
-          && incoming().createdAt == request.time
-          && incoming().updatedAt == request.time
-          && isWorkspaceMember(workspaceId));
-
-        allow update: if isAdmin() || (isVerified()
-          && isValidId(workspaceId)
-          && isValidId(customerId)
-          && isValidCustomer(incoming(), workspaceId)
-          && incoming().workspaceId == existing().workspaceId
-          && incoming().createdBy == existing().createdBy
-          && incoming().createdAt == existing().createdAt
-          && incoming().updatedAt == request.time
-          && isWorkspaceMember(workspaceId)
-          && incoming().diff(existing()).affectedKeys().hasOnly([
-            'name', 'type', 'ico', 'dic', 'address', 'city', 'zip', 'email', 'phone', 'note', 'updatedAt'
-          ]));
-
-        allow delete: if isAdmin() || (isVerified()
-          && isValidId(workspaceId)
-          && isValidId(customerId)
-          && isWorkspaceManagerOrOwner(workspaceId));
-      }
-
-      // -----------------------------------------------------------------------
-      // 3e. Invoices (/workspaces/{workspaceId}/invoices/{invoiceId})
-      // Supports SkladFaktura Android/Web synced schema + legacy schema
-      // -----------------------------------------------------------------------
-      match /invoices/{invoiceId} {
-        allow get: if isAdmin()
-          || (isValidId(workspaceId) && isValidId(invoiceId) && isSharedWorkspaceMember(workspaceId))
-          || (isValidId(workspaceId) && isValidId(invoiceId) && isWorkspaceMember(workspaceId));
-
-        allow list: if isAdmin()
-          || (hasVerifiedEmail() && isValidId(workspaceId) && resource.data.memberEmails is list && userEmail() in resource.data.memberEmails)
-          || (isValidId(workspaceId) && resource.data.workspaceId == workspaceId && isWorkspaceMember(workspaceId));
-
-        allow create: if isAdmin()
-          || (hasVerifiedEmail()
-            && isValidId(workspaceId)
-            && isValidId(invoiceId)
-            && isValidSharedInvoice(incoming(), workspaceId)
-            && incoming().createdAt == request.time
-            && incoming().updatedAt == request.time
-            && isSharedWorkspaceMember(workspaceId))
-          || (isVerified()
-            && isValidId(workspaceId)
-            && isValidId(invoiceId)
-            && isValidInvoice(incoming(), workspaceId)
-            && incoming().createdBy == request.auth.uid
-            && incoming().createdAt == request.time
-            && incoming().updatedAt == request.time
-            && isWorkspaceMember(workspaceId));
-
-        allow update: if isAdmin()
-          || (hasVerifiedEmail()
-            && isValidId(workspaceId)
-            && isValidId(invoiceId)
-            && isValidSharedInvoice(incoming(), workspaceId)
-            && incoming().workspaceId == existing().workspaceId
-            && incoming().createdAt == existing().createdAt
-            && incoming().updatedAt == request.time
-            && (
-              (isSharedWorkspaceAdmin(workspaceId)
-                && incoming().diff(existing()).affectedKeys().hasOnly(['memberEmails', 'updatedAt'])) ||
-              (isSharedWorkspaceMember(workspaceId)
-                && incoming().diff(existing()).affectedKeys().hasOnly([
-                  'companyId', 'companyName', 'companyIco', 'companyDic', 'companyAddress',
-                  'companyBankAccount', 'companyIban', 'invoiceNumber', 'variableSymbol',
-                  'documentType', 'reverseCharge', 'relatedInvoiceNumber', 'recurringInterval',
-                  'reminderCount', 'lastReminderDate', 'clientEmail', 'issueDate', 'taxDate',
-                  'dueDate', 'paymentMethod', 'status', 'clientId', 'clientName', 'clientIco',
-                  'clientDic', 'clientStreet', 'clientCity', 'clientZip', 'currency',
-                  'exchangeRate', 'legalNotice', 'sentAt', 'totalWithoutVat', 'totalVat',
-                  'totalWithVat', 'paidAmount', 'paidDate', 'matchedTransactionId', 'introText', 'note',
-                  'deductedFromStock', 'exportedToPohoda', 'invoiceTemplate', 'items', 'updatedAt'
-                ]))
-            ))
-          || (isVerified()
-            && isValidId(workspaceId)
-            && isValidId(invoiceId)
-            && isValidInvoice(incoming(), workspaceId)
-            && incoming().workspaceId == existing().workspaceId
-            && incoming().createdBy == existing().createdBy
-            && incoming().createdAt == existing().createdAt
-            && incoming().updatedAt == request.time
-            && existing().status != 'cancelled'
-            && (
-              (isWorkspaceMember(workspaceId)
-                && incoming().status in ['paid', 'cancelled', 'issued']
-                && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'paidAt', 'updatedAt'])) ||
-              (isWorkspaceMember(workspaceId)
-                && existing().status == 'draft'
-                && incoming().diff(existing()).affectedKeys().hasOnly([
-                  'number', 'variableSymbol', 'customerId', 'customerName', 'customerIco',
-                  'customerDic', 'customerAddress', 'issueDate', 'taxableDate', 'dueDate',
-                  'paymentMethod', 'status', 'stockDeducted', 'items', 'subtotal',
-                  'vatTotal', 'total', 'note', 'paidAt', 'updatedAt'
-                ]))
-            ));
-
-        allow delete: if isAdmin()
-          || (hasVerifiedEmail() && isValidId(workspaceId) && isValidId(invoiceId) && isSharedWorkspaceAdmin(workspaceId))
-          || (isVerified() && isValidId(workspaceId) && isValidId(invoiceId) && isWorkspaceOwner(workspaceId) && existing().status == 'draft');
-      }
-
-      // -----------------------------------------------------------------------
-      // 3f. SkladFaktura Team Members (/workspaces/{workspaceId}/teamMembers/{memberId})
-      // -----------------------------------------------------------------------
+      // 1. Team Members (Owner + up to 3 colleagues, Admin-managed)
       match /teamMembers/{memberId} {
-        allow get: if isAdmin() || (isValidId(workspaceId) && isValidId(memberId) && isSharedWorkspaceMember(workspaceId));
-        allow list: if isAdmin() || (hasVerifiedEmail() && isValidId(workspaceId) && resource.data.memberEmails is list && userEmail() in resource.data.memberEmails);
+        allow get: if hasVerifiedEmail() && isValidId(memberId) && userEmail() in existing().memberEmails;
+        allow list: if hasVerifiedEmail() && userEmail() in existing().memberEmails;
 
-        allow create: if isAdmin() || (hasVerifiedEmail()
-          && isValidId(workspaceId)
-          && isValidId(memberId)
-          && isValidSharedTeamMember(incoming(), workspaceId)
-          && incoming().createdAt == request.time
-          && incoming().updatedAt == request.time
-          && isSharedWorkspaceAdmin(workspaceId));
+        allow create: if hasVerifiedEmail() &&
+                         isValidId(memberId) &&
+                         isValidTeamMember(incoming(), workspaceId) &&
+                         incoming().keys().hasAll(['workspaceId', 'email', 'displayName', 'role', 'memberEmails', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['workspaceId', 'email', 'displayName', 'role', 'memberEmails', 'createdAt', 'updatedAt']) &&
+                         isWorkspaceAdmin(workspaceId);
 
-        allow update: if isAdmin() || (hasVerifiedEmail()
-          && isValidId(workspaceId)
-          && isValidId(memberId)
-          && isValidSharedTeamMember(incoming(), workspaceId)
-          && incoming().workspaceId == existing().workspaceId
-          && incoming().email == existing().email
-          && incoming().createdAt == existing().createdAt
-          && incoming().updatedAt == request.time
-          && isSharedWorkspaceAdmin(workspaceId)
-          && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'role', 'memberEmails', 'updatedAt']));
+        allow update: if hasVerifiedEmail() &&
+                         isValidId(memberId) &&
+                         isValidTeamMember(incoming(), workspaceId) &&
+                         isWorkspaceAdmin(workspaceId) &&
+                         incoming().workspaceId == existing().workspaceId &&
+                         incoming().createdAt == existing().createdAt && (
+                           // Action: Change role or displayName
+                           (existing().role != 'OWNER' &&
+                            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'role', 'memberEmails', 'updatedAt'])) ||
+                           // Action: Sync denormalized memberEmails
+                           incoming().diff(existing()).affectedKeys().hasOnly(['memberEmails', 'updatedAt'])
+                         );
 
-        allow delete: if isAdmin() || (hasVerifiedEmail()
-          && isValidId(workspaceId)
-          && isValidId(memberId)
-          && existing().role != 'OWNER'
-          && isSharedWorkspaceAdmin(workspaceId));
+        allow delete: if hasVerifiedEmail() &&
+                         isValidId(memberId) &&
+                         existing().role != 'OWNER' &&
+                         isWorkspaceAdmin(workspaceId);
       }
 
-      // -----------------------------------------------------------------------
-      // 3g. SkladFaktura Companies (/workspaces/{workspaceId}/companies/{companyId})
-      // -----------------------------------------------------------------------
+      // 2. Companies (2 accounting entities)
       match /companies/{companyId} {
-        allow get: if isAdmin() || (isValidId(workspaceId) && isValidId(companyId) && isSharedWorkspaceMember(workspaceId));
-        allow list: if isAdmin() || (hasVerifiedEmail() && isValidId(workspaceId) && resource.data.memberEmails is list && userEmail() in resource.data.memberEmails);
+        allow get: if isPrimaryAdmin() || (hasVerifiedEmail() && isValidId(companyId) && userEmail() in existing().memberEmails);
+        allow list: if isPrimaryAdmin() || (hasVerifiedEmail() && userEmail() in existing().memberEmails);
 
-        allow create: if isAdmin() || (hasVerifiedEmail()
-          && isValidId(workspaceId)
-          && isValidId(companyId)
-          && isValidSharedCompany(incoming(), workspaceId)
-          && incoming().createdAt == request.time
-          && incoming().updatedAt == request.time
-          && isSharedWorkspaceAdmin(workspaceId));
+        allow create: if hasVerifiedEmail() &&
+                         isValidId(companyId) &&
+                         isWorkspaceAdmin(workspaceId) &&
+                         isValidCompany(request.resource.data, workspaceId) &&
+                         request.resource.data.keys().hasOnly([
+                           'workspaceId', 'memberEmails', 'name', 'ico', 'dic', 'street', 'city', 'zip',
+                           'bankName', 'bankAccount', 'iban', 'bic', 'fioApiToken', 'lastBankSyncAt',
+                           'email', 'phone', 'invoicePrefix', 'nextInvoiceNumber', 'vatPayer', 'accentIndex',
+                           'invoiceTemplate', 'registryInfo', 'logoBase64', 'signatureBase64', 'defaultLegalNotice',
+                           'defaultPaymentLinkTemplate', 'createdAt', 'updatedAt'
+                         ]);
 
-        allow update: if isAdmin() || (hasVerifiedEmail()
-          && isValidId(workspaceId)
-          && isValidId(companyId)
-          && isValidSharedCompany(incoming(), workspaceId)
-          && incoming().workspaceId == existing().workspaceId
-          && incoming().createdAt == existing().createdAt
-          && incoming().updatedAt == request.time
-          && (
-            (isSharedWorkspaceAdmin(workspaceId) && incoming().diff(existing()).affectedKeys().hasOnly([
-              'memberEmails', 'name', 'ico', 'dic', 'street', 'city', 'zip',
-              'bankName', 'bankAccount', 'iban', 'bic', 'fioApiToken', 'lastBankSyncAt',
-              'email', 'phone', 'invoicePrefix', 'nextInvoiceNumber', 'vatPayer',
-              'accentIndex', 'invoiceTemplate', 'updatedAt'
-            ])) ||
-            (isSharedWorkspaceMember(workspaceId) && incoming().diff(existing()).affectedKeys().hasOnly([
-              'nextInvoiceNumber', 'lastBankSyncAt', 'updatedAt'
-            ]))
-          ));
+        allow update: if hasVerifiedEmail() &&
+                         isValidId(companyId) &&
+                         isValidCompany(request.resource.data, workspaceId) &&
+                         request.resource.data.workspaceId == resource.data.workspaceId &&
+                         request.resource.data.createdAt == resource.data.createdAt && (
+                           // Tier 1 (Admin): Edit full company profile, bank connection, branding, legal info, or sync memberEmails
+                           (isWorkspaceAdmin(workspaceId) &&
+                            request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                              'memberEmails', 'name', 'ico', 'dic', 'street', 'city', 'zip',
+                              'bankName', 'bankAccount', 'iban', 'bic', 'fioApiToken', 'lastBankSyncAt',
+                              'email', 'phone', 'invoicePrefix', 'nextInvoiceNumber', 'vatPayer', 'accentIndex',
+                              'invoiceTemplate', 'registryInfo', 'logoBase64', 'signatureBase64', 'defaultLegalNotice',
+                              'defaultPaymentLinkTemplate', 'updatedAt'
+                            ])) ||
+                           // Tier 2 (Member): Increment invoice number or record bank sync timestamp
+                           (isWorkspaceWriter(workspaceId) &&
+                            incoming().diff(existing()).affectedKeys().hasOnly([
+                              'nextInvoiceNumber', 'lastBankSyncAt', 'updatedAt'
+                            ]))
+                         );
 
-        allow delete: if isAdmin() || (hasVerifiedEmail() && isValidId(workspaceId) && isValidId(companyId) && isSharedWorkspaceAdmin(workspaceId));
+        allow delete: if hasVerifiedEmail() && isValidId(companyId) && isWorkspaceAdmin(workspaceId);
+
+        // 2a. Company Secrets (e.g., Fio API token — admin only)
+        match /secrets/{secretId} {
+          allow get: if isValidId(secretId) && (isWorkspaceAdmin(workspaceId) || isPrimaryAdmin());
+          allow list: if isWorkspaceAdmin(workspaceId) || isPrimaryAdmin();
+
+          allow create, update: if isValidId(secretId) &&
+                                   (isWorkspaceAdmin(workspaceId) || isPrimaryAdmin()) &&
+                                   incoming().keys().hasAll(['token', 'updatedAt']) &&
+                                   incoming().keys().hasOnly(['token', 'updatedAt']) &&
+                                   optStr(incoming().token, 160) &&
+                                   isValidTimestamp(incoming().updatedAt);
+
+          allow delete: if isValidId(secretId) && (isWorkspaceAdmin(workspaceId) || isPrimaryAdmin());
+        }
       }
 
-      // -----------------------------------------------------------------------
-      // 3h. SkladFaktura Warehouses (/workspaces/{workspaceId}/warehouses/{warehouseId})
-      // -----------------------------------------------------------------------
+      // 3. Warehouses (Shared + Separate)
       match /warehouses/{warehouseId} {
-        allow get: if isAdmin() || (isValidId(workspaceId) && isValidId(warehouseId) && isSharedWorkspaceMember(workspaceId));
-        allow list: if isAdmin() || (hasVerifiedEmail() && isValidId(workspaceId) && resource.data.memberEmails is list && userEmail() in resource.data.memberEmails);
+        allow get: if isPrimaryAdmin() || (hasVerifiedEmail() && isValidId(warehouseId) && userEmail() in existing().memberEmails);
+        allow list: if isPrimaryAdmin() || (hasVerifiedEmail() && userEmail() in existing().memberEmails);
 
-        allow create: if isAdmin() || (hasVerifiedEmail()
-          && isValidId(workspaceId)
-          && isValidId(warehouseId)
-          && isValidSharedWarehouse(incoming(), workspaceId)
-          && incoming().createdAt == request.time
-          && incoming().updatedAt == request.time
-          && isSharedWorkspaceAdmin(workspaceId));
+        allow create: if hasVerifiedEmail() &&
+                         isValidId(warehouseId) &&
+                         isValidWarehouse(incoming(), workspaceId) &&
+                         incoming().keys().hasAll([
+                           'workspaceId', 'memberEmails', 'name', 'code', 'shared', 'ownerCompanyId', 'location', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'workspaceId', 'memberEmails', 'name', 'code', 'shared', 'ownerCompanyId', 'location', 'createdAt', 'updatedAt'
+                         ]) &&
+                         isWorkspaceAdmin(workspaceId);
 
-        allow update: if isAdmin() || (hasVerifiedEmail()
-          && isValidId(workspaceId)
-          && isValidId(warehouseId)
-          && isValidSharedWarehouse(incoming(), workspaceId)
-          && incoming().workspaceId == existing().workspaceId
-          && incoming().createdAt == existing().createdAt
-          && incoming().updatedAt == request.time
-          && isSharedWorkspaceAdmin(workspaceId)
-          && incoming().diff(existing()).affectedKeys().hasOnly([
-            'memberEmails', 'name', 'code', 'shared', 'ownerCompanyId', 'location', 'updatedAt'
-          ]));
+        allow update: if hasVerifiedEmail() &&
+                         isValidId(warehouseId) &&
+                         isValidWarehouse(incoming(), workspaceId) &&
+                         isWorkspaceAdmin(workspaceId) &&
+                         incoming().workspaceId == existing().workspaceId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'memberEmails', 'name', 'code', 'shared', 'ownerCompanyId', 'location', 'updatedAt'
+                         ]);
 
-        allow delete: if isAdmin() || (hasVerifiedEmail() && isValidId(workspaceId) && isValidId(warehouseId) && isSharedWorkspaceAdmin(workspaceId));
+        allow delete: if hasVerifiedEmail() && isValidId(warehouseId) && isWorkspaceAdmin(workspaceId);
       }
 
-      // -----------------------------------------------------------------------
-      // 3i. SkladFaktura Inventory (/workspaces/{workspaceId}/inventory/{itemId})
-      // -----------------------------------------------------------------------
+      // 4. Inventory Items
       match /inventory/{itemId} {
-        allow get: if isAdmin() || (isValidId(workspaceId) && isValidId(itemId) && isSharedWorkspaceMember(workspaceId));
-        allow list: if isAdmin() || (hasVerifiedEmail() && isValidId(workspaceId) && resource.data.memberEmails is list && userEmail() in resource.data.memberEmails);
+        allow get: if isPrimaryAdmin() || (hasVerifiedEmail() && isValidId(itemId) && userEmail() in existing().memberEmails);
+        allow list: if isPrimaryAdmin() || (hasVerifiedEmail() && userEmail() in existing().memberEmails);
 
-        allow create: if isAdmin() || (hasVerifiedEmail()
-          && isValidId(workspaceId)
-          && isValidId(itemId)
-          && isValidSharedInventoryItem(incoming(), workspaceId)
-          && incoming().createdAt == request.time
-          && incoming().updatedAt == request.time
-          && isSharedWorkspaceMember(workspaceId));
+        allow create: if hasVerifiedEmail() &&
+                         isValidId(itemId) &&
+                         isValidInventoryItem(incoming(), workspaceId) &&
+                         incoming().keys().hasAll([
+                           'workspaceId', 'memberEmails', 'sku', 'name', 'ean', 'category', 'unit', 'quantity',
+                           'minQuantity', 'purchasePrice', 'salePrice', 'vatRate',
+                           'warehouseId', 'supplierName', 'notes', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'workspaceId', 'memberEmails', 'sku', 'name', 'ean', 'category', 'unit', 'quantity',
+                           'minQuantity', 'purchasePrice', 'salePrice', 'vatRate',
+                           'warehouseId', 'supplierName', 'notes', 'createdAt', 'updatedAt'
+                         ]) &&
+                         isWorkspaceWriter(workspaceId);
 
-        allow update: if isAdmin() || (hasVerifiedEmail()
-          && isValidId(workspaceId)
-          && isValidId(itemId)
-          && isValidSharedInventoryItem(incoming(), workspaceId)
-          && incoming().workspaceId == existing().workspaceId
-          && incoming().createdAt == existing().createdAt
-          && incoming().updatedAt == request.time
-          && (
-            (isSharedWorkspaceAdmin(workspaceId)
-              && incoming().diff(existing()).affectedKeys().hasOnly(['memberEmails', 'updatedAt'])) ||
-            (isSharedWorkspaceMember(workspaceId)
-              && incoming().diff(existing()).affectedKeys().hasOnly([
-                'sku', 'name', 'ean', 'category', 'unit', 'quantity', 'minQuantity',
-                'purchasePrice', 'salePrice', 'vatRate', 'warehouseId', 'supplierName',
-                'notes', 'updatedAt'
-              ]))
-          ));
+        allow update: if hasVerifiedEmail() &&
+                         isValidId(itemId) &&
+                         isValidInventoryItem(incoming(), workspaceId) &&
+                         incoming().workspaceId == existing().workspaceId &&
+                         incoming().createdAt == existing().createdAt && (
+                           // Action: Member edits item, adjusts quantity, or updates minQuantity alert threshold
+                           (isWorkspaceWriter(workspaceId) &&
+                            incoming().diff(existing()).affectedKeys().hasOnly([
+                              'sku', 'name', 'ean', 'category', 'unit', 'quantity',
+                              'minQuantity', 'purchasePrice', 'salePrice', 'vatRate',
+                              'warehouseId', 'supplierName', 'notes', 'updatedAt'
+                            ])) ||
+                           // Action: Admin syncs memberEmails across workspace
+                           (isWorkspaceAdmin(workspaceId) &&
+                            incoming().diff(existing()).affectedKeys().hasOnly(['memberEmails', 'updatedAt']))
+                         );
 
-        allow delete: if isAdmin() || (hasVerifiedEmail() && isValidId(workspaceId) && isValidId(itemId) && isSharedWorkspaceMember(workspaceId));
+        allow delete: if hasVerifiedEmail() && isValidId(itemId) && isWorkspaceWriter(workspaceId);
       }
 
-      // -----------------------------------------------------------------------
-      // 3j. SkladFaktura Stock Movements (/workspaces/{workspaceId}/stockMovements/{movementId})
-      // -----------------------------------------------------------------------
+      // 5. Stock Movements Log (Editable/deletable by workspace writers with strict schema validation)
       match /stockMovements/{movementId} {
-        allow get: if isAdmin() || (isValidId(workspaceId) && isValidId(movementId) && isSharedWorkspaceMember(workspaceId));
-        allow list: if isAdmin() || (hasVerifiedEmail() && isValidId(workspaceId) && resource.data.memberEmails is list && userEmail() in resource.data.memberEmails);
+        allow get: if hasVerifiedEmail() && isValidId(movementId) && userEmail() in existing().memberEmails;
+        allow list: if hasVerifiedEmail() && userEmail() in existing().memberEmails;
 
-        allow create: if isAdmin() || (hasVerifiedEmail()
-          && isValidId(workspaceId)
-          && isValidId(movementId)
-          && isValidSharedStockMovement(incoming(), workspaceId)
-          && incoming().createdAt == request.time
-          && isSharedWorkspaceMember(workspaceId));
+        allow create: if hasVerifiedEmail() &&
+                         isValidId(movementId) &&
+                         isValidStockMovement(incoming(), workspaceId) &&
+                         incoming().keys().hasAll([
+                           'workspaceId', 'memberEmails', 'itemId', 'itemName', 'itemSku', 'warehouseId',
+                           'companyId', 'movementType', 'quantityDelta', 'unit',
+                           'unitPrice', 'documentRef', 'note', 'createdAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'workspaceId', 'memberEmails', 'itemId', 'itemName', 'itemSku', 'warehouseId',
+                           'companyId', 'movementType', 'quantityDelta', 'unit',
+                           'unitPrice', 'documentRef', 'note', 'createdAt'
+                         ]) &&
+                         isWorkspaceWriter(workspaceId);
 
-        allow update: if isAdmin() || (hasVerifiedEmail()
-          && isValidId(workspaceId)
-          && isValidId(movementId)
-          && isValidSharedStockMovement(incoming(), workspaceId)
-          && incoming().workspaceId == existing().workspaceId
-          && incoming().createdAt == existing().createdAt
-          && (
-            (isSharedWorkspaceAdmin(workspaceId)
-              && incoming().diff(existing()).affectedKeys().hasOnly(['memberEmails'])) ||
-            (isSharedWorkspaceMember(workspaceId)
-              && incoming().diff(existing()).affectedKeys().hasOnly([
-                'itemId', 'itemName', 'itemSku', 'warehouseId', 'companyId',
-                'movementType', 'quantityDelta', 'unit', 'unitPrice', 'documentRef', 'note'
-              ]))
-          ));
+        allow update: if hasVerifiedEmail() &&
+                         isValidId(movementId) &&
+                         isValidStockMovement(incoming(), workspaceId) &&
+                         incoming().workspaceId == existing().workspaceId &&
+                         incoming().createdAt == existing().createdAt && (
+                           // Action: Workspace writer repairs/links or manually edits a stock movement
+                           (isWorkspaceWriter(workspaceId) &&
+                            incoming().memberEmails == existing().memberEmails &&
+                            incoming().diff(existing()).affectedKeys().hasOnly([
+                              'itemId', 'itemName', 'itemSku', 'warehouseId',
+                              'movementType', 'quantityDelta', 'unit',
+                              'unitPrice', 'documentRef', 'note'
+                            ])) ||
+                           // Action: Admin syncs memberEmails across workspace
+                           (isWorkspaceAdmin(workspaceId) &&
+                            incoming().diff(existing()).affectedKeys().hasOnly(['memberEmails']))
+                         );
 
-        allow delete: if isAdmin() || (hasVerifiedEmail() && isValidId(workspaceId) && isValidId(movementId) && isSharedWorkspaceMember(workspaceId));
+        allow delete: if hasVerifiedEmail() && isValidId(movementId) && isWorkspaceAdmin(workspaceId);
       }
 
-      // -----------------------------------------------------------------------
-      // 3k. SkladFaktura Clients (/workspaces/{workspaceId}/clients/{clientId})
-      // -----------------------------------------------------------------------
+      // 6. Clients Directory
       match /clients/{clientId} {
-        allow get: if isAdmin() || (isValidId(workspaceId) && isValidId(clientId) && isSharedWorkspaceMember(workspaceId));
-        allow list: if isAdmin() || (hasVerifiedEmail() && isValidId(workspaceId) && resource.data.memberEmails is list && userEmail() in resource.data.memberEmails);
+        allow get: if isPrimaryAdmin() || (hasVerifiedEmail() && isValidId(clientId) && userEmail() in existing().memberEmails);
+        allow list: if isPrimaryAdmin() || (hasVerifiedEmail() && userEmail() in existing().memberEmails);
 
-        allow create: if isAdmin() || (hasVerifiedEmail()
-          && isValidId(workspaceId)
-          && isValidId(clientId)
-          && isValidSharedClient(incoming(), workspaceId)
-          && incoming().createdAt == request.time
-          && incoming().updatedAt == request.time
-          && isSharedWorkspaceMember(workspaceId));
+        allow create: if hasVerifiedEmail() &&
+                         isValidId(clientId) &&
+                         isValidClient(incoming(), workspaceId) &&
+                         incoming().keys().hasAll([
+                           'workspaceId', 'memberEmails', 'name', 'ico', 'dic', 'street', 'city', 'zip',
+                           'country', 'email', 'phone', 'bankAccount', 'notes', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'workspaceId', 'memberEmails', 'name', 'ico', 'dic', 'street', 'city', 'zip',
+                           'country', 'email', 'phone', 'bankAccount', 'notes', 'createdAt', 'updatedAt'
+                         ]) &&
+                         isWorkspaceWriter(workspaceId);
 
-        allow update: if isAdmin() || (hasVerifiedEmail()
-          && isValidId(workspaceId)
-          && isValidId(clientId)
-          && isValidSharedClient(incoming(), workspaceId)
-          && incoming().workspaceId == existing().workspaceId
-          && incoming().createdAt == existing().createdAt
-          && incoming().updatedAt == request.time
-          && (
-            (isSharedWorkspaceAdmin(workspaceId)
-              && incoming().diff(existing()).affectedKeys().hasOnly(['memberEmails', 'updatedAt'])) ||
-            (isSharedWorkspaceMember(workspaceId)
-              && incoming().diff(existing()).affectedKeys().hasOnly([
-                'name', 'ico', 'dic', 'street', 'city', 'zip', 'country',
-                'email', 'phone', 'bankAccount', 'notes', 'updatedAt'
-              ]))
-          ));
+        allow update: if hasVerifiedEmail() &&
+                         isValidId(clientId) &&
+                         isValidClient(incoming(), workspaceId) &&
+                         incoming().workspaceId == existing().workspaceId &&
+                         incoming().createdAt == existing().createdAt && (
+                           (isWorkspaceWriter(workspaceId) &&
+                            incoming().diff(existing()).affectedKeys().hasOnly([
+                              'name', 'ico', 'dic', 'street', 'city', 'zip',
+                              'country', 'email', 'phone', 'bankAccount', 'notes', 'updatedAt'
+                            ])) ||
+                           (isWorkspaceAdmin(workspaceId) &&
+                            incoming().diff(existing()).affectedKeys().hasOnly(['memberEmails', 'updatedAt']))
+                         );
 
-        allow delete: if isAdmin() || (hasVerifiedEmail() && isValidId(workspaceId) && isValidId(clientId) && isSharedWorkspaceMember(workspaceId));
+        allow delete: if hasVerifiedEmail() && isValidId(clientId) && isWorkspaceWriter(workspaceId);
       }
 
-      // -----------------------------------------------------------------------
-      // 3l. SkladFaktura Bank Transactions (/workspaces/{workspaceId}/bankTransactions/{txId})
-      // -----------------------------------------------------------------------
+      // 7. Invoices (Terminal state lock on CANCELLED)
+      match /invoices/{invoiceId} {
+        allow get: if hasVerifiedEmail() && isValidId(invoiceId) && userEmail() in existing().memberEmails;
+        allow list: if hasVerifiedEmail() && userEmail() in existing().memberEmails;
+
+        allow create: if isValidId(invoiceId) &&
+                         isWorkspaceWriter(workspaceId) &&
+                         isValidInvoice(request.resource.data, workspaceId) &&
+                         request.resource.data.keys().hasOnly([
+                           'workspaceId', 'memberEmails', 'companyId', 'companyName', 'companyIco', 'companyDic',
+                           'companyAddress', 'companyBankAccount', 'companyIban', 'companyRegistryInfo', 'companyVatPayer',
+                           'invoiceNumber', 'variableSymbol', 'constantSymbol', 'specificSymbol', 'orderNumber',
+                           'documentType', 'reverseCharge', 'relatedInvoiceNumber', 'recurringInterval',
+                           'reminderCount', 'lastReminderDate', 'clientEmail',
+                           'issueDate', 'taxDate', 'dueDate', 'paymentMethod',
+                           'status', 'clientId', 'clientName', 'clientIco', 'clientDic',
+                           'clientStreet', 'clientCity', 'clientZip', 'currency',
+                           'exchangeRate', 'documentLanguage', 'paymentLinkUrl', 'sentAt', 'clientViewedAt',
+                           'totalWithoutVat', 'totalVat', 'totalWithVat', 'recyclingFeeTotal', 'exciseTaxAmount',
+                           'legalNotice', 'paidAmount', 'paidDate',
+                           'matchedTransactionId', 'note', 'deductedFromStock', 'exportedToPohoda',
+                           'invoiceTemplate', 'items', 'createdAt', 'updatedAt'
+                         ]);
+
+        allow update: if isValidId(invoiceId) &&
+                         request.resource.data.workspaceId == resource.data.workspaceId &&
+                         request.resource.data.createdAt == resource.data.createdAt &&
+                         isValidInvoiceUpdate(request.resource.data) && (
+                           (isWorkspaceAdmin(workspaceId) &&
+                            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['memberEmails', 'updatedAt'])) ||
+                           (resource.data.status != 'CANCELLED' &&
+                            isWorkspaceWriter(workspaceId) &&
+                            isValidInvoiceMemberUpdateKeys(request.resource.data.diff(resource.data).affectedKeys()))
+                         );
+
+        allow delete: if hasVerifiedEmail() && isValidId(invoiceId) && isWorkspaceAdmin(workspaceId);
+      }
+
+      // 8. Bank Transactions (Fio API & GPC/CSV/Email statement payment matching)
       match /bankTransactions/{txId} {
-        allow get: if isAdmin() || (isValidId(workspaceId) && isValidId(txId) && isSharedWorkspaceMember(workspaceId));
-        allow list: if isAdmin() || (hasVerifiedEmail() && isValidId(workspaceId) && resource.data.memberEmails is list && userEmail() in resource.data.memberEmails);
+        allow get: if hasVerifiedEmail() && isValidId(txId) && userEmail() in existing().memberEmails;
+        allow list: if hasVerifiedEmail() && userEmail() in existing().memberEmails;
 
-        allow create: if isAdmin() || (hasVerifiedEmail()
-          && isValidId(workspaceId)
-          && isValidId(txId)
-          && isValidSharedBankTransaction(incoming(), workspaceId)
-          && incoming().createdAt == request.time
-          && incoming().updatedAt == request.time
-          && isSharedWorkspaceMember(workspaceId));
+        allow create: if hasVerifiedEmail() &&
+                         isValidId(txId) &&
+                         isValidBankTransaction(incoming(), workspaceId) &&
+                         incoming().keys().hasAll([
+                           'workspaceId', 'memberEmails', 'companyId', 'externalId', 'date', 'amount',
+                           'currency', 'variableSymbol', 'counterpartyName', 'counterpartyAccount',
+                           'message', 'matchedInvoiceId', 'matchedInvoiceNumber', 'matchStatus',
+                           'source', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'workspaceId', 'memberEmails', 'companyId', 'externalId', 'date', 'amount',
+                           'currency', 'variableSymbol', 'counterpartyName', 'counterpartyAccount',
+                           'message', 'matchedInvoiceId', 'matchedInvoiceNumber',
+                           'matchedExpenseId', 'matchedExpenseNumber', 'matchStatus',
+                           'source', 'createdAt', 'updatedAt'
+                         ]) &&
+                         isWorkspaceWriter(workspaceId);
 
-        allow update: if isAdmin() || (hasVerifiedEmail()
-          && isValidId(workspaceId)
-          && isValidId(txId)
-          && isValidSharedBankTransaction(incoming(), workspaceId)
-          && incoming().workspaceId == existing().workspaceId
-          && incoming().createdAt == existing().createdAt
-          && incoming().updatedAt == request.time
-          && (
-            (isSharedWorkspaceAdmin(workspaceId)
-              && incoming().diff(existing()).affectedKeys().hasOnly(['memberEmails', 'updatedAt'])) ||
-            (isSharedWorkspaceMember(workspaceId)
-              && incoming().diff(existing()).affectedKeys().hasOnly([
-                'matchedInvoiceId', 'matchedInvoiceNumber', 'matchStatus', 'message', 'updatedAt'
-              ]))
-          ));
+        allow update: if hasVerifiedEmail() &&
+                         isValidId(txId) &&
+                         isValidBankTransaction(incoming(), workspaceId) &&
+                         incoming().workspaceId == existing().workspaceId &&
+                         incoming().createdAt == existing().createdAt && (
+                           (isWorkspaceWriter(workspaceId) &&
+                            incoming().diff(existing()).affectedKeys().hasOnly([
+                              'matchedInvoiceId', 'matchedInvoiceNumber',
+                              'matchedExpenseId', 'matchedExpenseNumber', 'matchStatus', 'updatedAt'
+                            ])) ||
+                           (isWorkspaceAdmin(workspaceId) &&
+                            incoming().diff(existing()).affectedKeys().hasOnly(['memberEmails', 'updatedAt']))
+                         );
 
-        allow delete: if isAdmin() || (hasVerifiedEmail() && isValidId(workspaceId) && isValidId(txId) && isSharedWorkspaceAdmin(workspaceId));
+        allow delete: if hasVerifiedEmail() && isValidId(txId) && isWorkspaceAdmin(workspaceId);
       }
 
-      // -----------------------------------------------------------------------
-      // 3m. SkladFaktura Expenses (/workspaces/{workspaceId}/expenses/{expenseId})
-      // -----------------------------------------------------------------------
+      // 9. Received Invoices (Náklady / Přijaté faktury & Kniha závazků)
+      match /receivedInvoices/{recId} {
+        allow get: if hasVerifiedEmail() && isValidId(recId) && userEmail() in existing().memberEmails;
+        allow list: if hasVerifiedEmail() && userEmail() in existing().memberEmails;
+
+        allow create: if isValidId(recId) &&
+                         isWorkspaceWriter(workspaceId) &&
+                         isValidReceivedInvoice(request.resource.data, workspaceId) &&
+                         request.resource.data.keys().hasOnly([
+                           'workspaceId', 'memberEmails', 'companyId',
+                           'supplierName', 'supplierIco', 'supplierDic', 'supplierBankAccount',
+                           'invoiceNumber', 'variableSymbol', 'issueDate', 'taxDate', 'dueDate',
+                           'category', 'currency', 'exchangeRate',
+                           'totalWithoutVat', 'vatRate', 'totalVat', 'totalWithVat',
+                           'status', 'paidDate', 'note', 'createdAt', 'updatedAt'
+                         ]);
+
+        allow update: if isValidId(recId) &&
+                         request.resource.data.workspaceId == resource.data.workspaceId &&
+                         request.resource.data.createdAt == resource.data.createdAt &&
+                         isValidReceivedInvoice(request.resource.data, workspaceId) && (
+                           (isWorkspaceAdmin(workspaceId) &&
+                            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['memberEmails', 'updatedAt'])) ||
+                           (isWorkspaceWriter(workspaceId) &&
+                            request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                              'supplierName', 'supplierIco', 'supplierDic', 'supplierBankAccount',
+                              'invoiceNumber', 'variableSymbol', 'issueDate', 'taxDate', 'dueDate',
+                              'category', 'currency', 'exchangeRate',
+                              'totalWithoutVat', 'vatRate', 'totalVat', 'totalWithVat',
+                              'status', 'paidDate', 'note', 'updatedAt'
+                            ]))
+                         );
+
+        allow delete: if hasVerifiedEmail() && isValidId(recId) && isWorkspaceWriter(workspaceId);
+      }
+
+      // 10. Cash Register Documents (Pokladní doklady PPD / VPD & Prodejky)
+      match /cashDocuments/{docId} {
+        allow get: if hasVerifiedEmail() && isValidId(docId) && userEmail() in existing().memberEmails;
+        allow list: if hasVerifiedEmail() && userEmail() in existing().memberEmails;
+
+        allow create: if isValidId(docId) &&
+                         isWorkspaceWriter(workspaceId) &&
+                         isValidCashDocument(request.resource.data, workspaceId) &&
+                         request.resource.data.keys().hasOnly([
+                           'workspaceId', 'memberEmails', 'companyId', 'documentNumber', 'docKind',
+                           'date', 'counterpartyName', 'counterpartyIco', 'purpose',
+                           'relatedInvoiceNumber', 'currency', 'amountWithoutVat', 'vatRate',
+                           'vatAmount', 'amountWithVat', 'note', 'createdAt', 'updatedAt'
+                         ]);
+
+        allow update: if isValidId(docId) &&
+                         request.resource.data.workspaceId == resource.data.workspaceId &&
+                         request.resource.data.createdAt == resource.data.createdAt &&
+                         isValidCashDocument(request.resource.data, workspaceId) && (
+                           (isWorkspaceAdmin(workspaceId) &&
+                            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['memberEmails', 'updatedAt'])) ||
+                           (isWorkspaceWriter(workspaceId) &&
+                            request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                              'documentNumber', 'docKind', 'date', 'counterpartyName', 'counterpartyIco',
+                              'purpose', 'relatedInvoiceNumber', 'currency', 'amountWithoutVat',
+                              'vatRate', 'vatAmount', 'amountWithVat', 'note', 'updatedAt'
+                            ]))
+                         );
+
+        allow delete: if hasVerifiedEmail() && isValidId(docId) && isWorkspaceWriter(workspaceId);
+      }
+
+      // 11. Stock-In Source Document Archive (Příjemky, faktury a dodací listy pro zpětnou kontrolu)
+      match /stockReceipts/{receiptId} {
+        allow get: if hasVerifiedEmail() && isValidId(receiptId) && userEmail() in existing().memberEmails;
+        allow list: if hasVerifiedEmail() && userEmail() in existing().memberEmails;
+
+        allow create: if hasVerifiedEmail() &&
+                         isValidId(receiptId) &&
+                         isWorkspaceWriter(workspaceId) &&
+                         isValidStockReceipt(incoming(), workspaceId) &&
+                         incoming().keys().hasAll([
+                           'workspaceId', 'memberEmails', 'companyId', 'warehouseId',
+                           'documentNumber', 'documentType', 'supplierName', 'supplierIco',
+                           'extractionSource', 'currency', 'exchangeRate', 'totalPurchaseCzk',
+                           'itemCount', 'fileName', 'mimeType', 'fileSizeBytes',
+                           'attachmentBase64', 'rawOcrText', 'note', 'items', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'workspaceId', 'memberEmails', 'companyId', 'warehouseId',
+                           'documentNumber', 'documentType', 'supplierName', 'supplierIco',
+                           'extractionSource', 'currency', 'exchangeRate', 'totalPurchaseCzk',
+                           'itemCount', 'fileName', 'mimeType', 'fileSizeBytes',
+                           'attachmentBase64', 'rawOcrText', 'note', 'items', 'createdAt', 'updatedAt'
+                         ]);
+
+        allow update: if hasVerifiedEmail() &&
+                         isValidId(receiptId) &&
+                         isValidStockReceipt(incoming(), workspaceId) &&
+                         incoming().workspaceId == existing().workspaceId &&
+                         incoming().createdAt == existing().createdAt && (
+                           (isWorkspaceWriter(workspaceId) &&
+                            incoming().memberEmails == existing().memberEmails &&
+                            incoming().diff(existing()).affectedKeys().hasOnly(['note', 'updatedAt'])) ||
+                           (isWorkspaceAdmin(workspaceId) &&
+                            incoming().diff(existing()).affectedKeys().hasOnly(['memberEmails', 'updatedAt']))
+                         );
+
+        allow delete: if hasVerifiedEmail() && isValidId(receiptId) && isWorkspaceAdmin(workspaceId);
+      }
+
+      // 12. Shared Expenses (Náklady a přijaté doklady — 100 % kompatibilní se SkladFaktura Web)
       match /expenses/{expenseId} {
-        allow get: if isAdmin() || (isValidId(workspaceId) && isValidId(expenseId) && isSharedWorkspaceMember(workspaceId));
-        allow list: if isAdmin() || (hasVerifiedEmail() && isValidId(workspaceId) && resource.data.memberEmails is list && userEmail() in resource.data.memberEmails);
+        allow get: if isPrimaryAdmin() || (hasVerifiedEmail() && isValidId(expenseId) && userEmail() in existing().memberEmails);
+        allow list: if isPrimaryAdmin() || (hasVerifiedEmail() && userEmail() in existing().memberEmails);
 
-        allow create: if isAdmin() || (hasVerifiedEmail()
-          && isValidId(workspaceId)
-          && isValidId(expenseId)
-          && isValidSharedExpense(incoming(), workspaceId)
-          && incoming().createdAt == request.time
-          && incoming().updatedAt == request.time
-          && isSharedWorkspaceMember(workspaceId));
+        allow create: if hasVerifiedEmail() &&
+                         isValidId(expenseId) &&
+                         (isPrimaryAdmin() || isWorkspaceWriter(workspaceId)) &&
+                         isValidExpense(incoming(), workspaceId) &&
+                         incoming().keys().hasOnly([
+                           'id', 'workspaceId', 'memberEmails', 'companyId', 'documentType', 'category',
+                           'documentNumber', 'variableSymbol', 'supplierName', 'supplierIco', 'supplierDic',
+                           'supplierBankAccount', 'issueDate', 'taxDate', 'dueDate', 'paymentMethod',
+                           'status', 'currency', 'exchangeRate', 'amountWithoutVat', 'vatRate',
+                           'vatAmount', 'totalWithVat', 'base21', 'vat21', 'base12', 'vat12', 'base0',
+                           'reverseCharge', 'deductibleVat', 'paidDate', 'matchedTransactionId',
+                           'description', 'note', 'sourceFileName', 'createdAt', 'updatedAt'
+                         ]);
 
-        allow update: if isAdmin() || (hasVerifiedEmail()
-          && isValidId(workspaceId)
-          && isValidId(expenseId)
-          && isValidSharedExpense(incoming(), workspaceId)
-          && incoming().workspaceId == existing().workspaceId
-          && incoming().createdAt == existing().createdAt
-          && incoming().updatedAt == request.time
-          && (
-            (isSharedWorkspaceAdmin(workspaceId)
-              && incoming().diff(existing()).affectedKeys().hasOnly(['memberEmails', 'updatedAt'])) ||
-            (isSharedWorkspaceMember(workspaceId)
-              && incoming().diff(existing()).affectedKeys().hasOnly([
-                'companyId', 'documentType', 'category', 'documentNumber', 'variableSymbol',
-                'supplierName', 'supplierIco', 'supplierDic', 'supplierBankAccount',
-                'issueDate', 'taxDate', 'dueDate', 'paymentMethod', 'status', 'currency',
-                'exchangeRate', 'amountWithoutVat', 'vatRate', 'vatAmount', 'totalWithVat',
-                'base21', 'vat21', 'base12', 'vat12', 'base0', 'reverseCharge',
-                'deductibleVat', 'paidDate', 'matchedTransactionId', 'description',
-                'note', 'sourceFileName', 'updatedAt'
-              ]))
-          ));
+        allow update: if hasVerifiedEmail() &&
+                         isValidId(expenseId) &&
+                         incoming().workspaceId == existing().workspaceId &&
+                         incoming().createdAt == existing().createdAt &&
+                         isValidExpense(incoming(), workspaceId) && (
+                           ((isPrimaryAdmin() || isWorkspaceAdmin(workspaceId)) &&
+                            incoming().diff(existing()).affectedKeys().hasOnly(['memberEmails', 'updatedAt'])) ||
+                           ((isPrimaryAdmin() || isWorkspaceWriter(workspaceId)) &&
+                            incoming().diff(existing()).affectedKeys().hasOnly([
+                              'id', 'companyId', 'documentType', 'category', 'documentNumber', 'variableSymbol',
+                              'supplierName', 'supplierIco', 'supplierDic', 'supplierBankAccount',
+                              'issueDate', 'taxDate', 'dueDate', 'paymentMethod', 'status',
+                              'currency', 'exchangeRate', 'amountWithoutVat', 'vatRate',
+                              'vatAmount', 'totalWithVat', 'base21', 'vat21', 'base12', 'vat12', 'base0',
+                              'reverseCharge', 'deductibleVat', 'paidDate', 'matchedTransactionId',
+                              'description', 'note', 'sourceFileName', 'updatedAt'
+                            ]))
+                         );
 
-        allow delete: if isAdmin() || (hasVerifiedEmail() && isValidId(workspaceId) && isValidId(expenseId) && isSharedWorkspaceMember(workspaceId));
+        allow delete: if hasVerifiedEmail() && isValidId(expenseId) && (isPrimaryAdmin() || isWorkspaceWriter(workspaceId));
       }
     }
   }

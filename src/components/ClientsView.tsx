@@ -78,6 +78,8 @@ export function ClientsView({ onCreateInvoiceForClient }: ClientsViewProps) {
   const [vatCheckResult, setVatCheckResult] = useState<VatCheckResult | null>(null);
   const [saving, setSaving] = useState(false);
   const [syncingFromInvoices, setSyncingFromInvoices] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<Client | null>(null);
+  const [deletingClient, setDeletingClient] = useState(false);
 
   const missingFromInvoicesCount = useMemo(
     () => findMissingClientsFromInvoices(invoices, clients).length,
@@ -168,7 +170,7 @@ export function ClientsView({ onCreateInvoiceForClient }: ClientsViewProps) {
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!workspace || !form) return;
+    if (!workspace || !form || isReadOnlyAccountant) return;
     setSaving(true);
     try {
       await saveClient(workspace, form);
@@ -181,13 +183,18 @@ export function ClientsView({ onCreateInvoiceForClient }: ClientsViewProps) {
     }
   };
 
-  const handleDelete = async (client: Client) => {
-    if (!workspace) return;
+  const handleConfirmDelete = async () => {
+    if (!workspace || !deleteTarget || isReadOnlyAccountant) return;
+    setDeletingClient(true);
     try {
-      await deleteClient(workspace.id, client.id);
-      notify(`Klient ${client.name} byl odstraněn.`, 'info');
+      const target = deleteTarget;
+      await deleteClient(workspace.id, target.id);
+      notify(`Klient ${target.name} byl odstraněn.`, 'info');
+      setDeleteTarget(null);
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Odstranění klienta selhalo.', 'error');
+    } finally {
+      setDeletingClient(false);
     }
   };
 
@@ -270,7 +277,7 @@ export function ClientsView({ onCreateInvoiceForClient }: ClientsViewProps) {
                   <th className="py-3 px-4">IČO / DIČ</th>
                   <th className="py-3 px-4">Adresa</th>
                   <th className="py-3 px-4">Kontakt</th>
-                  <th className="py-3 px-4 text-right">Akce</th>
+                  {!isReadOnlyAccountant && <th className="py-3 px-4 text-right">Akce</th>}
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 text-sm">
@@ -296,6 +303,7 @@ export function ClientsView({ onCreateInvoiceForClient }: ClientsViewProps) {
                       <p>{client.email || '—'}</p>
                       {client.phone && <p className="text-slate-500 tabular-nums">{client.phone}</p>}
                     </td>
+                    {!isReadOnlyAccountant && (
                     <td className="py-3 px-4 text-right whitespace-nowrap">
                       <div className="inline-flex items-center gap-1">
                         <button
@@ -332,13 +340,15 @@ export function ClientsView({ onCreateInvoiceForClient }: ClientsViewProps) {
                         </button>
                         <button
                           type="button"
-                          onClick={() => handleDelete(client)}
+                          onClick={() => setDeleteTarget(client)}
+                          title="Odstranit klienta"
                           className="p-1.5 text-slate-400 hover:text-red-600 rounded-md"
                         >
                           <Trash2 className="w-4 h-4" />
                         </button>
                       </div>
                     </td>
+                    )}
                   </tr>
                 ))}
               </tbody>
@@ -348,7 +358,7 @@ export function ClientsView({ onCreateInvoiceForClient }: ClientsViewProps) {
       </div>
 
       {/* Modal: Create/Edit Client with ARES */}
-      {form && (
+      {form && !isReadOnlyAccountant && (
         <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4 overflow-y-auto">
           <form
             onSubmit={handleSave}
@@ -536,6 +546,48 @@ export function ClientsView({ onCreateInvoiceForClient }: ClientsViewProps) {
               </button>
             </div>
           </form>
+        </div>
+      )}
+
+      {/* Modal: Confirm single client deletion */}
+      {deleteTarget && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4"
+          onClick={() => !deletingClient && setDeleteTarget(null)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md bg-white border border-slate-200 rounded-xl p-6 space-y-4"
+          >
+            <div className="flex items-center gap-2 text-red-700">
+              <Trash2 className="w-4 h-4 shrink-0" />
+              <h3 className="text-base font-semibold">Smazat klienta {deleteTarget.name}?</h3>
+            </div>
+            <p className="text-sm text-slate-600">
+              Klient{deleteTarget.ico ? ` (IČO ${deleteTarget.ico})` : ''} bude trvale odstraněn ze
+              sdíleného adresáře. Již vystavené faktury zůstanou zachovány. Tuto akci nelze vrátit
+              zpět.
+            </p>
+            <div className="pt-2 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={deletingClient}
+                onClick={() => setDeleteTarget(null)}
+                className="px-4 py-2 text-sm font-medium text-slate-600 hover:text-slate-900"
+              >
+                Zrušit
+              </button>
+              <button
+                type="button"
+                disabled={deletingClient}
+                onClick={handleConfirmDelete}
+                className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-white bg-red-600 hover:bg-red-700 rounded-lg disabled:opacity-60"
+              >
+                {deletingClient && <Loader2 className="w-4 h-4 animate-spin" />}
+                Trvale smazat
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

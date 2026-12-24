@@ -16,6 +16,8 @@ export interface Workspace {
   name: string;
   memberEmails: string[];
   adminEmails: string[];
+  /** E-maily s rolí Účetní (jen čtení). Pravidla jim zakazují zápis, pokud nejsou v adminEmails. Max 10. */
+  accountantEmails?: string[];
   createdAt?: Timestamp | null;
   updatedAt?: Timestamp | null;
 }

@@ -197,6 +197,8 @@ export function ExpensesView({ initialFiles, onConsumeInitialFiles }: ExpensesVi
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
   const [bulkEditOpen, setBulkEditOpen] = useState(false);
   const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<Expense | null>(null);
+  const [deletingExpense, setDeletingExpense] = useState(false);
   const [bulkAttachFiles, setBulkAttachFiles] = useState<File[] | null>(null);
   const [bulkBusy, setBulkBusy] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -381,6 +383,7 @@ export function ExpensesView({ initialFiles, onConsumeInitialFiles }: ExpensesVi
   };
 
   const handleBulkApplyEdit = async (patch: BulkExpensePatch) => {
+    if (isReadOnlyAccountant) return;
     if (!workspace || selectedExpenses.length === 0 || bulkBusy) return;
     setBulkBusy(true);
     try {
@@ -405,6 +408,7 @@ export function ExpensesView({ initialFiles, onConsumeInitialFiles }: ExpensesVi
   };
 
   const handleBulkQuickMarkPaid = async () => {
+    if (isReadOnlyAccountant) return;
     if (!workspace || selectedExpenses.length === 0 || bulkBusy) return;
     const unpaid = selectedExpenses.filter((e) => e.status !== 'PAID');
     if (unpaid.length === 0) {
@@ -433,6 +437,7 @@ export function ExpensesView({ initialFiles, onConsumeInitialFiles }: ExpensesVi
   };
 
   const handleBulkConfirmDelete = async () => {
+    if (isReadOnlyAccountant) return;
     if (!workspace || selectedExpenses.length === 0 || bulkBusy) return;
     setBulkBusy(true);
     try {
@@ -459,6 +464,7 @@ export function ExpensesView({ initialFiles, onConsumeInitialFiles }: ExpensesVi
   };
 
   const handleBulkAttachCommit = async (pairs: Array<{ expense: Expense; file: File }>) => {
+    if (isReadOnlyAccountant) return;
     if (!workspace || pairs.length === 0 || bulkBusy) return;
     setBulkBusy(true);
     try {
@@ -486,6 +492,7 @@ export function ExpensesView({ initialFiles, onConsumeInitialFiles }: ExpensesVi
   };
 
   const handleAttachFileToExpense = async (exp: Expense, file: File) => {
+    if (isReadOnlyAccountant) return;
     if (!workspace) return;
     try {
       const saved = await saveExpenseAttachment({
@@ -561,6 +568,7 @@ export function ExpensesView({ initialFiles, onConsumeInitialFiles }: ExpensesVi
   };
 
   const openNewForm = () => {
+    if (isReadOnlyAccountant) return;
     if (!activeCompany) return;
     setVatResult(null);
     setEditingQueueId(null);
@@ -569,6 +577,7 @@ export function ExpensesView({ initialFiles, onConsumeInitialFiles }: ExpensesVi
   };
 
   const openEditForm = (exp: Expense) => {
+    if (isReadOnlyAccountant) return;
     setVatResult(null);
     setEditingQueueId(null);
     setPendingAttachmentFile(null);
@@ -762,6 +771,7 @@ export function ExpensesView({ initialFiles, onConsumeInitialFiles }: ExpensesVi
   };
 
   const handleAiOcrUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (isReadOnlyAccountant) return;
     const files = Array.from(e.target.files || []);
     if (files.length === 0) return;
     e.target.value = '';
@@ -769,6 +779,7 @@ export function ExpensesView({ initialFiles, onConsumeInitialFiles }: ExpensesVi
   };
 
   const handleIsdocUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (isReadOnlyAccountant) return;
     const files = Array.from(e.target.files || []);
     if (files.length === 0) return;
     e.target.value = '';
@@ -777,6 +788,7 @@ export function ExpensesView({ initialFiles, onConsumeInitialFiles }: ExpensesVi
 
   const handleDropFiles = (e: React.DragEvent<HTMLDivElement>) => {
     e.preventDefault();
+    if (isReadOnlyAccountant) return;
     e.stopPropagation();
     setDragActive(false);
     const files = Array.from(e.dataTransfer.files || []);
@@ -824,6 +836,7 @@ export function ExpensesView({ initialFiles, onConsumeInitialFiles }: ExpensesVi
   };
 
   const handleCommitBulkQueue = async () => {
+    if (isReadOnlyAccountant) return;
     if (!workspace || committingQueue) return;
     const toSave = queuedItems.filter((q) => q.selected && q.status === 'READY' && q.draft);
     if (toSave.length === 0) {
@@ -955,6 +968,7 @@ export function ExpensesView({ initialFiles, onConsumeInitialFiles }: ExpensesVi
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isReadOnlyAccountant) return;
     if (!workspace || !form) return;
 
     // If editing an item from the bulk queue, update it inside the queue instead of saving immediately
@@ -1011,6 +1025,7 @@ export function ExpensesView({ initialFiles, onConsumeInitialFiles }: ExpensesVi
   };
 
   const handleMarkPaid = async (exp: Expense) => {
+    if (isReadOnlyAccountant) return;
     if (!workspace) return;
     try {
       const { expense, savedToCloud } = await markExpensePaidRecord(
@@ -1029,9 +1044,11 @@ export function ExpensesView({ initialFiles, onConsumeInitialFiles }: ExpensesVi
     }
   };
 
-  const handleDelete = async (exp: Expense) => {
-    if (!workspace) return;
+  const handleConfirmDelete = async () => {
+    if (!workspace || !deleteTarget || isReadOnlyAccountant) return;
+    setDeletingExpense(true);
     try {
+      const exp = deleteTarget;
       const { savedToCloud } = await deleteExpenseRecord(
         workspace.id,
         exp.id,
@@ -1043,8 +1060,11 @@ export function ExpensesView({ initialFiles, onConsumeInitialFiles }: ExpensesVi
       await deleteExpenseAttachment(exp.id);
       setAttachmentTick((t) => t + 1);
       notify('Nákladový doklad byl odstraněn.', 'info');
+      setDeleteTarget(null);
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Odstranění selhalo.', 'error');
+    } finally {
+      setDeletingExpense(false);
     }
   };
 
@@ -1956,7 +1976,7 @@ export function ExpensesView({ initialFiles, onConsumeInitialFiles }: ExpensesVi
                               </button>
                               <button
                                 type="button"
-                                onClick={() => handleDelete(exp)}
+                                onClick={() => setDeleteTarget(exp)}
                                 className="p-1.5 text-slate-400 hover:text-red-600 rounded-md"
                                 title="Odstranit"
                               >
@@ -2482,6 +2502,51 @@ export function ExpensesView({ initialFiles, onConsumeInitialFiles }: ExpensesVi
           onClose={() => setBulkDeleteOpen(false)}
           onConfirm={handleBulkConfirmDelete}
         />
+      )}
+
+      {/* Modal: Confirm single expense deletion */}
+      {deleteTarget && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4"
+          onClick={() => !deletingExpense && setDeleteTarget(null)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md bg-white border border-slate-200 rounded-xl p-6 space-y-4"
+          >
+            <div className="flex items-center gap-2 text-red-700">
+              <Trash2 className="w-4 h-4 shrink-0" />
+              <h3 className="text-base font-semibold">Smazat nákladový doklad?</h3>
+            </div>
+            <p className="text-sm text-slate-600">
+              Doklad <strong>{deleteTarget.supplierName}</strong>
+              {deleteTarget.documentNumber ? ` (${deleteTarget.documentNumber})` : ''} za{' '}
+              <strong className="tabular-nums">
+                {formatCzk(deleteTarget.totalWithVat, deleteTarget.currency)}
+              </strong>{' '}
+              včetně případné přílohy bude trvale odstraněn. Tuto akci nelze vrátit zpět.
+            </p>
+            <div className="pt-2 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={deletingExpense}
+                onClick={() => setDeleteTarget(null)}
+                className="px-4 py-2 text-sm font-medium text-slate-600 hover:text-slate-900"
+              >
+                Zrušit
+              </button>
+              <button
+                type="button"
+                disabled={deletingExpense}
+                onClick={handleConfirmDelete}
+                className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-white bg-red-600 hover:bg-red-700 rounded-lg disabled:opacity-60"
+              >
+                {deletingExpense && <Loader2 className="w-4 h-4 animate-spin" />}
+                Trvale smazat
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
       {/* Modal: Bulk Attach Original Files to Existing Expenses */}

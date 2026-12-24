@@ -18,6 +18,7 @@ import {
   autoMatchUnmatchedTransactionsByVs,
   ignoreBankTransaction,
   importAndMatchBankTransactions,
+  loadOrMigrateCompanyFioToken,
   pairTransactionToInvoice,
 } from '../lib/firestoreService';
 import { pairOutgoingTransactionToExpense } from '../lib/expenseService';
@@ -37,6 +38,8 @@ export function BankMatchingView({
 }: BankMatchingViewProps = {}) {
   const {
     workspace,
+    userEmail,
+    isCurrentUserAdmin,
     activeCompany,
     invoices,
     expenses,
@@ -47,6 +50,7 @@ export function BankMatchingView({
     loadOlderBankTransactions,
     fetchFioTransactions,
     notify,
+    isReadOnlyAccountant,
   } = useApp();
 
   const palette = getCompanyPalette(activeCompany?.accentIndex);
@@ -55,6 +59,8 @@ export function BankMatchingView({
 
   const [statusFilter, setStatusFilter] = useState<FilterStatus>('ALL');
   const [syncingFio, setSyncingFio] = useState(false);
+  const [fioToken, setFioToken] = useState('');
+  const [fioTokenLoaded, setFioTokenLoaded] = useState(false);
   const [autoMatching, setAutoMatching] = useState(false);
   const [importingPreview, setImportingPreview] = useState(false);
 
@@ -63,6 +69,40 @@ export function BankMatchingView({
   const [avizoText, setAvizoText] = useState('');
   const [pairingTx, setPairingTx] = useState<BankTransaction | null>(null);
   const [pairingBusy, setPairingBusy] = useState(false);
+
+  const activeCompanyRef = useRef(activeCompany);
+  activeCompanyRef.current = activeCompany;
+
+  useEffect(() => {
+    setFioToken('');
+    setFioTokenLoaded(false);
+    const company = activeCompanyRef.current;
+    if (!workspace || !company || !isCurrentUserAdmin) return;
+    let active = true;
+    loadOrMigrateCompanyFioToken(workspace, company, userEmail)
+      .then(({ token, migrated }) => {
+        if (!active) return;
+        setFioToken(token);
+        setFioTokenLoaded(true);
+        if (migrated) {
+          notify('Fio API token byl přesunut do chráněného úložiště administrátora.', 'info');
+        }
+      })
+      .catch((err) => {
+        if (!active) return;
+        setFioTokenLoaded(true);
+        notify(
+          err instanceof Error
+            ? err.message
+            : 'Nepodařilo se načíst Fio API token z chráněného úložiště.',
+          'error'
+        );
+      });
+    return () => {
+      active = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [workspace?.id, activeCompany?.id, isCurrentUserAdmin, userEmail]);
 
   const companyTx = useMemo(
     () => bankTransactions.filter((t) => !activeCompany || t.companyId === activeCompany.id),
@@ -100,17 +140,32 @@ export function BankMatchingView({
   }, [companyTx]);
 
   const handleFioSync = async () => {
+    if (isReadOnlyAccountant) return;
     if (!workspace || !activeCompany) return;
-    if (!activeCompany.fioApiToken.trim()) {
-      notify(
-        'V nastavení firmy chybí Fio API token. Doplňte jej v Nastavení → Firemní údaje.',
-        'error'
-      );
+    if (!isCurrentUserAdmin) {
+      notify('Synchronizaci přes Fio API spouští administrátor.', 'info');
       return;
     }
     setSyncingFio(true);
     try {
-      const parsed = await fetchFioTransactions(activeCompany.fioApiToken.trim(), 30);
+      let token = fioToken.trim();
+      if (!fioTokenLoaded) {
+        const res = await loadOrMigrateCompanyFioToken(workspace, activeCompany, userEmail);
+        token = res.token.trim();
+        setFioToken(token);
+        setFioTokenLoaded(true);
+        if (res.migrated) {
+          notify('Fio API token byl přesunut do chráněného úložiště administrátora.', 'info');
+        }
+      }
+      if (!token) {
+        notify(
+          'V nastavení firmy chybí Fio API token. Doplňte jej v Nastavení → Firemní údaje.',
+          'error'
+        );
+        return;
+      }
+      const parsed = await fetchFioTransactions(token, 30);
       const existingIds = new Set(companyTx.map((t) => t.externalId));
       const fresh = parsed.filter((tx) => !existingIds.has(tx.externalId));
       if (fresh.length === 0) {
@@ -171,14 +226,15 @@ export function BankMatchingView({
   };
 
   useEffect(() => {
-    if (!initialFile || !activeCompany) return;
+    if (!initialFile || !activeCompany || isReadOnlyAccountant) return;
     if (consumedFileRef.current === initialFile) return;
     consumedFileRef.current = initialFile;
     onConsumeInitialFile?.();
     void processStatementFile(initialFile);
-  }, [initialFile, activeCompany]);
+  }, [initialFile, activeCompany, isReadOnlyAccountant]);
 
   const handleParseAvizo = async () => {
+    if (isReadOnlyAccountant) return;
     if (!activeCompany || !avizoText.trim()) return;
     try {
       const { buildStatementImportPreview } = await import('../lib/bankParser');
@@ -207,6 +263,7 @@ export function BankMatchingView({
   };
 
   const handleConfirmPreviewImport = async () => {
+    if (isReadOnlyAccountant) return;
     if (!workspace || !activeCompany || !preview) return;
     if (preview.newTransactions.length === 0) {
       notify('Všechny pohyby v tomto výpisu už byly importovány dříve.', 'info');
@@ -249,6 +306,7 @@ export function BankMatchingView({
   };
 
   const handleAutoMatchUnmatched = async () => {
+    if (isReadOnlyAccountant) return;
     if (!workspace) return;
     setAutoMatching(true);
     try {
@@ -297,6 +355,7 @@ export function BankMatchingView({
   };
 
   const handleManualPair = async (invoice: Invoice) => {
+    if (isReadOnlyAccountant) return;
     if (!workspace || !pairingTx) return;
     setPairingBusy(true);
     try {
@@ -315,6 +374,7 @@ export function BankMatchingView({
   };
 
   const handleManualPairExpense = async (expense: Expense) => {
+    if (isReadOnlyAccountant) return;
     if (!workspace || !pairingTx) return;
     setPairingBusy(true);
     try {
@@ -339,6 +399,7 @@ export function BankMatchingView({
   };
 
   const handleIgnore = async (tx: BankTransaction) => {
+    if (isReadOnlyAccountant) return;
     if (!workspace) return;
     try {
       await ignoreBankTransaction(workspace.id, tx.id);
@@ -374,6 +435,7 @@ export function BankMatchingView({
           )}
         </div>
 
+        {!isReadOnlyAccountant && (
         <div className="flex flex-wrap items-center gap-2">
           <input
             ref={fileInputRef}
@@ -415,9 +477,14 @@ export function BankMatchingView({
           <button
             type="button"
             onClick={handleFioSync}
-            disabled={syncingFio}
+            disabled={syncingFio || !isCurrentUserAdmin}
+            title={
+              isCurrentUserAdmin
+                ? 'Stáhnout bankovní pohyby za posledních 30 dní přes Fio API'
+                : 'Synchronizaci přes Fio API spouští administrátor.'
+            }
             style={{ backgroundColor: palette.primary }}
-            className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-white rounded-lg hover:opacity-95 disabled:opacity-60 whitespace-nowrap"
+            className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-white rounded-lg hover:opacity-95 disabled:opacity-50 whitespace-nowrap"
           >
             {syncingFio ? (
               <Loader2 className="w-4 h-4 animate-spin" />
@@ -427,7 +494,15 @@ export function BankMatchingView({
             Stáhnout Fio API (30 dní)
           </button>
         </div>
+        )}
       </div>
+
+      {!isCurrentUserAdmin && (
+        <div className="bg-slate-50 border border-slate-200 rounded-xl px-4 py-3 text-xs text-slate-600">
+          Synchronizaci pohybů přes Fio API spouští administrátor. Výpis můžete kdykoli nahrát
+          ručně (ABO/GPC, CSV, MT940, CAMT.053) nebo vložit bankovní avízo.
+        </div>
+      )}
 
       {/* Filter bar */}
       <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-wrap items-center justify-between gap-3">
@@ -553,7 +628,9 @@ export function BankMatchingView({
             <Landmark className="w-8 h-8 text-slate-300 mx-auto" />
             <p className="mt-3 text-sm font-medium text-slate-900">Žádné bankovní pohyby</p>
             <p className="mt-1 text-xs text-slate-500">
-              Stáhněte pohyby přes Fio API nebo nahrajte výpis ve formátu ABO/GPC či CSV.
+              {isCurrentUserAdmin
+                ? 'Stáhněte pohyby přes Fio API nebo nahrajte výpis ve formátu ABO/GPC či CSV.'
+                : 'Nahrajte výpis ve formátu ABO/GPC či CSV. Synchronizaci přes Fio API spouští administrátor.'}
             </p>
           </div>
         ) : (
@@ -566,7 +643,7 @@ export function BankMatchingView({
                   <th className="py-3 px-4">VS</th>
                   <th className="py-3 px-4 text-right">Částka</th>
                   <th className="py-3 px-4">Stav párování</th>
-                  <th className="py-3 px-4 text-right">Akce</th>
+                  {!isReadOnlyAccountant && <th className="py-3 px-4 text-right">Akce</th>}
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 text-sm">
@@ -610,6 +687,7 @@ export function BankMatchingView({
                         <span className="text-amber-700 font-medium">Nespárováno</span>
                       )}
                     </td>
+                    {!isReadOnlyAccountant && (
                     <td className="py-3 px-4 text-right whitespace-nowrap">
                       {tx.matchStatus === 'UNMATCHED' && (
                         <div className="inline-flex items-center gap-1">
@@ -643,6 +721,7 @@ export function BankMatchingView({
                         </div>
                       )}
                     </td>
+                    )}
                   </tr>
                 ))}
               </tbody>

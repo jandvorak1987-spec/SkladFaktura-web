@@ -27,7 +27,8 @@ import {
   OperationType,
 } from '../lib/firebase';
 import { apiFetch, setApiWorkspaceId } from '../lib/apiFetch';
-import { ensureSharedWorkspace } from '../lib/firestoreService';
+import { ensureSharedWorkspace, workspaceFromDoc } from '../lib/firestoreService';
+import { isListedAccountant } from '../lib/workspaceRoles';
 import { mirrorWorkspaceMembers } from '../lib/workspaceMirror';
 import { loadLocalExpenses } from '../lib/expenseService';
 import {
@@ -278,7 +279,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       root,
       (snap) => {
         if (snap.exists()) {
-          setWorkspace({ id: snap.id, ...(snap.data() as Omit<Workspace, 'id'>) });
+          setWorkspace(workspaceFromDoc(snap.id, snap.data()));
         }
       },
       (err) => captureSnapshotError(err, OperationType.GET, `workspaces/${workspaceId}`)
@@ -567,6 +568,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
     if (workspace && workspace.ownerEmail.toLowerCase() === userEmail) return 'OWNER';
     if (isCurrentUserAdmin) return 'ADMIN';
     if (isAccountantMember(currentTeamMember)) return 'ACCOUNTANT';
+    // Stejný zdroj, podle kterého pravidla (isWorkspaceWriter) zakazují zápis.
+    if (isListedAccountant(workspace?.accountantEmails, userEmail)) return 'ACCOUNTANT';
     return 'MEMBER';
   }, [workspace, userEmail, isCurrentUserAdmin, currentTeamMember]);
 

@@ -20,6 +20,7 @@ import {
   History,
   Layers,
   List,
+  Loader2,
   Minus,
   Package,
   Paperclip,
@@ -165,6 +166,8 @@ export function InventoryView({ onNavigate }: InventoryViewProps) {
 
   const [editingMinId, setEditingMinId] = useState<string | null>(null);
   const [editingMinVal, setEditingMinVal] = useState('');
+  const [deleteTarget, setDeleteTarget] = useState<InventoryItem | null>(null);
+  const [deletingItem, setDeletingItem] = useState(false);
 
   // Bulk selection & actions
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
@@ -475,6 +478,7 @@ export function InventoryView({ onNavigate }: InventoryViewProps) {
 
   const handleSaveItem = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isReadOnlyAccountant) return;
     if (!workspace || !editingItem) return;
     setSaving(true);
     try {
@@ -519,6 +523,7 @@ export function InventoryView({ onNavigate }: InventoryViewProps) {
 
   const handleQuickAdjust = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isReadOnlyAccountant) return;
     if (!workspace || !adjustTarget) return;
     const rawQty = Math.abs(Number(adjustQty.replace(',', '.')) || 0);
     if (rawQty <= 0) {
@@ -551,6 +556,7 @@ export function InventoryView({ onNavigate }: InventoryViewProps) {
   };
 
   const handleSaveMinQty = async (item: InventoryItem) => {
+    if (isReadOnlyAccountant) return;
     if (!workspace) return;
     const val = Math.max(0, Number(editingMinVal.replace(',', '.')) || 0);
     try {
@@ -562,13 +568,18 @@ export function InventoryView({ onNavigate }: InventoryViewProps) {
     }
   };
 
-  const handleDelete = async (item: InventoryItem) => {
-    if (!workspace) return;
+  const handleConfirmDelete = async () => {
+    if (!workspace || !deleteTarget || isReadOnlyAccountant) return;
+    setDeletingItem(true);
     try {
+      const item = deleteTarget;
       await deleteInventoryItem(workspace.id, item.id);
       notify(`Položka ${item.name} byla odstraněna ze skladu.`, 'info');
+      setDeleteTarget(null);
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Položku se nepodařilo smazat.', 'error');
+    } finally {
+      setDeletingItem(false);
     }
   };
 
@@ -594,6 +605,7 @@ export function InventoryView({ onNavigate }: InventoryViewProps) {
   };
 
   const handleRenameCategorySubmit = async (oldCatName: string) => {
+    if (isReadOnlyAccountant) return;
     if (!workspace) return;
     const newName = renamingCategoryVal.trim().slice(0, 80);
     if (!newName || newName === oldCatName) {
@@ -621,6 +633,7 @@ export function InventoryView({ onNavigate }: InventoryViewProps) {
   };
 
   const handleRestoreOrphanMovement = async (mov: StockMovement) => {
+    if (isReadOnlyAccountant) return;
     if (!workspace) return;
     setRestoringMovId(mov.id);
     try {
@@ -644,6 +657,7 @@ export function InventoryView({ onNavigate }: InventoryViewProps) {
   };
 
   const handleBulkRestoreOrphans = async () => {
+    if (isReadOnlyAccountant) return;
     if (!workspace || orphanReceiptMovements.length === 0) return;
     setBulkRepairing('ORPHAN');
     try {
@@ -668,6 +682,7 @@ export function InventoryView({ onNavigate }: InventoryViewProps) {
   };
 
   const handleSplitMislinkedSingle = async (mov: StockMovement, wrongCard: InventoryItem) => {
+    if (isReadOnlyAccountant) return;
     if (!workspace) return;
     setSplittingMovId(mov.id);
     try {
@@ -687,6 +702,7 @@ export function InventoryView({ onNavigate }: InventoryViewProps) {
   };
 
   const handleBulkSplitMislinked = async () => {
+    if (isReadOnlyAccountant) return;
     if (!workspace || mislinkedMovementPairs.length === 0) return;
     setBulkRepairing('MISLINKED');
     try {
@@ -1011,6 +1027,7 @@ export function InventoryView({ onNavigate }: InventoryViewProps) {
                 </button>
               </div>
 
+              {!isReadOnlyAccountant && (
               <div className="flex flex-wrap items-center gap-1.5">
                 <button
                   type="button"
@@ -1064,6 +1081,7 @@ export function InventoryView({ onNavigate }: InventoryViewProps) {
                   Smazat
                 </button>
               </div>
+              )}
             </div>
           )}
 
@@ -1163,7 +1181,7 @@ export function InventoryView({ onNavigate }: InventoryViewProps) {
                                   · {formatQty(group.totalQty)} ks)
                                 </span>
 
-                                {!group.isUncategorized &&
+                                {!group.isUncategorized && !isReadOnlyAccountant &&
                                   (renamingCategory === group.key ? (
                                     <div className="inline-flex items-center gap-1 ml-1">
                                       <input
@@ -1287,7 +1305,11 @@ export function InventoryView({ onNavigate }: InventoryViewProps) {
                                   )}
                                 </td>
                                 <td className="py-3 px-4 text-right tabular-nums">
-                                  {editingMinId === item.id ? (
+                                  {isReadOnlyAccountant ? (
+                                    <span className="text-xs text-slate-600">
+                                      {formatQty(item.minQuantity)} {item.unit}
+                                    </span>
+                                  ) : editingMinId === item.id ? (
                                     <div className="inline-flex items-center gap-1 justify-end">
                                       <QtyInput
                                         value={editingMinVal}
@@ -1391,7 +1413,7 @@ export function InventoryView({ onNavigate }: InventoryViewProps) {
                                       </button>
                                       <button
                                         type="button"
-                                        onClick={() => handleDelete(item)}
+                                        onClick={() => setDeleteTarget(item)}
                                         title="Smazat položku"
                                         className="p-1.5 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded-md transition-colors"
                                       >
@@ -1759,7 +1781,7 @@ export function InventoryView({ onNavigate }: InventoryViewProps) {
       )}
 
       {/* Modal: Quick Stock Adjust */}
-      {adjustTarget && (
+      {adjustTarget && !isReadOnlyAccountant && (
         <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
           <form
             onSubmit={handleQuickAdjust}
@@ -1868,7 +1890,7 @@ export function InventoryView({ onNavigate }: InventoryViewProps) {
       )}
 
       {/* Modal: Create/Edit Inventory Item */}
-      {editingItem && (
+      {editingItem && !isReadOnlyAccountant && (
         <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4 overflow-y-auto">
           <form
             onSubmit={handleSaveItem}
@@ -2152,7 +2174,7 @@ export function InventoryView({ onNavigate }: InventoryViewProps) {
 
       {/* Lazy-loaded Modals */}
       <Suspense fallback={null}>
-        {priceEditorOpen && workspace && (
+        {priceEditorOpen && workspace && !isReadOnlyAccountant && (
           <BulkPriceEditorModal
             allItems={accessibleItems}
             preselectedItems={selectedItems}
@@ -2170,7 +2192,7 @@ export function InventoryView({ onNavigate }: InventoryViewProps) {
             onError={(msg) => notify(msg, 'error')}
           />
         )}
-        {bulkModal && workspace && (
+        {bulkModal && workspace && !isReadOnlyAccountant && (
           <InventoryBulkModals
             modal={bulkModal}
             selectedItems={selectedItems}
@@ -2188,7 +2210,7 @@ export function InventoryView({ onNavigate }: InventoryViewProps) {
             onError={(msg) => notify(msg, 'error')}
           />
         )}
-        {nerxTargetItems && workspace && (
+        {nerxTargetItems && workspace && !isReadOnlyAccountant && (
           <NerxCategorizeModal
             items={nerxTargetItems}
             existingCategories={allWorkspaceCategories}
@@ -2218,7 +2240,7 @@ export function InventoryView({ onNavigate }: InventoryViewProps) {
             onNotify={notify}
           />
         )}
-        {editingMovement && workspace && (
+        {editingMovement && workspace && !isReadOnlyAccountant && (
           <EditMovementModal
             workspace={workspace}
             movement={editingMovement}
@@ -2233,7 +2255,7 @@ export function InventoryView({ onNavigate }: InventoryViewProps) {
             onError={(msg) => notify(msg, 'error')}
           />
         )}
-        {deletingMovements && workspace && (
+        {deletingMovements && workspace && !isReadOnlyAccountant && (
           <DeleteMovementModal
             workspace={workspace}
             movements={deletingMovements.movements}
@@ -2247,7 +2269,7 @@ export function InventoryView({ onNavigate }: InventoryViewProps) {
             onError={(msg) => notify(msg, 'error')}
           />
         )}
-        {unifyModalOpen && workspace && (
+        {unifyModalOpen && workspace && !isReadOnlyAccountant && (
           <ProductUnifyModal
             workspace={workspace}
             activeCompanyId={activeCompany?.id || 'company_1'}
@@ -2260,6 +2282,49 @@ export function InventoryView({ onNavigate }: InventoryViewProps) {
           />
         )}
       </Suspense>
+
+      {/* Modal: Confirm single inventory item deletion */}
+      {deleteTarget && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4"
+          onClick={() => !deletingItem && setDeleteTarget(null)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md bg-white border border-slate-200 rounded-xl p-6 space-y-4"
+          >
+            <div className="flex items-center gap-2 text-red-700">
+              <Trash2 className="w-4 h-4 shrink-0" />
+              <h3 className="text-base font-semibold">Smazat skladovou kartu?</h3>
+            </div>
+            <p className="text-sm text-slate-600">
+              Položka <strong>{deleteTarget.name}</strong>
+              {deleteTarget.sku ? ` (${deleteTarget.sku})` : ''} bude trvale odstraněna ze skladu
+              (historie již proběhlých pohybů a vystavených faktur zůstane zachována). Tuto akci
+              nelze vrátit zpět.
+            </p>
+            <div className="pt-2 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={deletingItem}
+                onClick={() => setDeleteTarget(null)}
+                className="px-4 py-2 text-sm font-medium text-slate-600 hover:text-slate-900"
+              >
+                Zrušit
+              </button>
+              <button
+                type="button"
+                disabled={deletingItem}
+                onClick={handleConfirmDelete}
+                className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-white bg-red-600 hover:bg-red-700 rounded-lg disabled:opacity-60"
+              >
+                {deletingItem && <Loader2 className="w-4 h-4 animate-spin" />}
+                Trvale smazat
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

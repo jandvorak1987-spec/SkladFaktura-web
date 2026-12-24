@@ -35,6 +35,7 @@ export function AlertsCenterView({ onNavigate }: AlertsCenterViewProps) {
     lowStockItems,
     invoices,
     notify,
+    isReadOnlyAccountant,
   } = useApp();
 
   const [tab, setTab] = useState<AlertsTab>('STOCK');
@@ -58,6 +59,7 @@ export function AlertsCenterView({ onNavigate }: AlertsCenterViewProps) {
   }, [invoices, activeCompany]);
 
   const handleQuickRestock = async (item: InventoryItem) => {
+    if (isReadOnlyAccountant) return;
     if (!workspace) return;
     const raw = restockQtyMap[item.id] || String(Math.max(1, Math.ceil(item.minQuantity - item.quantity + 1)));
     const delta = Math.abs(Number(raw.replace(',', '.')) || 0);
@@ -81,6 +83,7 @@ export function AlertsCenterView({ onNavigate }: AlertsCenterViewProps) {
   };
 
   const handleUpdateMin = async (item: InventoryItem) => {
+    if (isReadOnlyAccountant) return;
     if (!workspace) return;
     const val = Math.max(0, Number((minEditMap[item.id] ?? String(item.minQuantity)).replace(',', '.')) || 0);
     setBusyId(`min_${item.id}`);
@@ -95,6 +98,7 @@ export function AlertsCenterView({ onNavigate }: AlertsCenterViewProps) {
   };
 
   const handleMarkPaid = async (invoice: Invoice) => {
+    if (isReadOnlyAccountant) return;
     if (!workspace) return;
     setBusyId(invoice.id);
     try {
@@ -188,6 +192,7 @@ export function AlertsCenterView({ onNavigate }: AlertsCenterViewProps) {
                       </p>
                     </div>
 
+                    {!isReadOnlyAccountant && (
                     <div className="flex flex-wrap items-center gap-3 shrink-0">
                       <div className="flex items-center gap-1.5">
                         <span className="text-xs text-slate-500">Min:</span>
@@ -227,6 +232,7 @@ export function AlertsCenterView({ onNavigate }: AlertsCenterViewProps) {
                         </button>
                       </div>
                     </div>
+                    )}
                   </div>
                 );
               })}
@@ -278,14 +284,16 @@ export function AlertsCenterView({ onNavigate }: AlertsCenterViewProps) {
                       <span className="text-sm font-bold text-slate-900 tabular-nums mr-2">
                         {formatCzk(remaining, inv.currency)}
                       </span>
-                      <button
-                        type="button"
-                        disabled={busyId === inv.id}
-                        onClick={() => handleMarkPaid(inv)}
-                        className="px-3 py-1.5 text-xs font-medium text-emerald-800 bg-emerald-50 border border-emerald-200 hover:bg-emerald-100 rounded-md whitespace-nowrap"
-                      >
-                        Označit uhrazeno
-                      </button>
+                      {!isReadOnlyAccountant && (
+                        <button
+                          type="button"
+                          disabled={busyId === inv.id}
+                          onClick={() => handleMarkPaid(inv)}
+                          className="px-3 py-1.5 text-xs font-medium text-emerald-800 bg-emerald-50 border border-emerald-200 hover:bg-emerald-100 rounded-md whitespace-nowrap"
+                        >
+                          Označit uhrazeno
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => onNavigate('bank-matching')}

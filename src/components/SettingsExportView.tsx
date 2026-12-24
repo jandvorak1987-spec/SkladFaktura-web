@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useEffect, useMemo, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
   Building2,
@@ -25,9 +25,11 @@ import {
   addColleague,
   createCompany,
   createWarehouse,
+  loadOrMigrateCompanyFioToken,
   markInvoicesExportedToPohoda,
   removeColleague,
   saveCompany,
+  saveCompanyFioToken,
   setColleagueRole,
 } from '../lib/firestoreService';
 import {
@@ -93,8 +95,14 @@ export function SettingsExportView() {
 
   const [tab, setTab] = useState<SettingsTab>(isReadOnlyAccountant ? 'POHODA' : 'COMPANY');
   const [draftCompany, setDraftCompany] = useState<Company | null>(activeCompany);
+  const [fioToken, setFioToken] = useState('');
+  const [loadedFioToken, setLoadedFioToken] = useState('');
+  const [fioTokenLoaded, setFioTokenLoaded] = useState(false);
   const [aresBusy, setAresBusy] = useState(false);
   const [savingCompany, setSavingCompany] = useState(false);
+
+  const activeCompanyRef = useRef(activeCompany);
+  activeCompanyRef.current = activeCompany;
 
   // Add new company modal
   const [newCompOpen, setNewCompOpen] = useState(false);
@@ -169,6 +177,38 @@ export function SettingsExportView() {
     if (activeCompany) setWhOwnerCompanyId(activeCompany.id);
   }, [activeCompany]);
 
+  useEffect(() => {
+    setFioToken('');
+    setLoadedFioToken('');
+    setFioTokenLoaded(false);
+    const company = activeCompanyRef.current;
+    if (!workspace || !company || !isCurrentUserAdmin) return;
+    let active = true;
+    loadOrMigrateCompanyFioToken(workspace, company, userEmail)
+      .then(({ token, migrated }) => {
+        if (!active) return;
+        setFioToken(token);
+        setLoadedFioToken(token);
+        setFioTokenLoaded(true);
+        if (migrated) {
+          notify('Fio API token byl přesunut do chráněného úložiště administrátora.', 'info');
+        }
+      })
+      .catch((err) => {
+        if (!active) return;
+        notify(
+          err instanceof Error
+            ? err.message
+            : 'Nepodařilo se načíst Fio API token z chráněného úložiště.',
+          'error'
+        );
+      });
+    return () => {
+      active = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [workspace?.id, activeCompany?.id, isCurrentUserAdmin, userEmail]);
+
   const palette = getCompanyPalette(draftCompany?.accentIndex ?? activeCompany?.accentIndex);
 
   const companyInvoices = useMemo(
@@ -230,7 +270,12 @@ export function SettingsExportView() {
     if (!workspace || !draftCompany) return;
     setSavingCompany(true);
     try {
-      await saveCompany(workspace, draftCompany);
+      await saveCompany(workspace, { ...draftCompany, fioApiToken: '' });
+      if (isCurrentUserAdmin && fioTokenLoaded && fioToken.trim() !== loadedFioToken.trim()) {
+        await saveCompanyFioToken(workspace, draftCompany.id, fioToken, userEmail);
+        setLoadedFioToken(fioToken.trim().slice(0, 160));
+        setFioToken(fioToken.trim().slice(0, 160));
+      }
       notify(`Údaje firmy ${draftCompany.name} byly uloženy a synchronizovány.`);
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Uložení firmy selhalo.', 'error');
@@ -783,16 +828,24 @@ export function SettingsExportView() {
                   <label className="block text-xs font-medium text-slate-700 mb-1">
                     Fio banka API token (pouze čtení výpisů)
                   </label>
-                  <input
-                    type="password"
-                    disabled={!isCurrentUserAdmin}
-                    value={draftCompany.fioApiToken}
-                    onChange={(e) =>
-                      setDraftCompany({ ...draftCompany, fioApiToken: e.target.value })
-                    }
-                    placeholder="Vložte token z Fio Internetbankingu"
-                    className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg disabled:bg-slate-50"
-                  />
+                  {isCurrentUserAdmin ? (
+                    <input
+                      type="password"
+                      disabled={!fioTokenLoaded}
+                      value={fioToken}
+                      onChange={(e) => setFioToken(e.target.value)}
+                      placeholder={
+                        fioTokenLoaded
+                          ? 'Vložte token z Fio Internetbankingu'
+                          : 'Načítám token z chráněného úložiště…'
+                      }
+                      className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg disabled:bg-slate-50"
+                    />
+                  ) : (
+                    <p className="px-3 py-2 text-xs text-slate-600 bg-slate-50 border border-slate-200 rounded-lg">
+                      Fio API token spravuje a synchronizaci spouští pouze administrátor.
+                    </p>
+                  )}
                 </div>
 
                 <div>
@@ -1132,6 +1185,7 @@ export function SettingsExportView() {
                                   callerEmail: userEmail,
                                   member,
                                   newRole: nextRole,
+                                  currentMembers: teamMembers,
                                 });
                                 const lbl =
                                   nextRole === 'ACCOUNTANT'
@@ -1161,6 +1215,7 @@ export function SettingsExportView() {
                                   workspace,
                                   callerEmail: userEmail,
                                   member,
+                                  currentMembers: teamMembers,
                                 });
                                 notify(`${displayNameClean} byl odebrán z týmu.`, 'info');
                               } catch (err) {
