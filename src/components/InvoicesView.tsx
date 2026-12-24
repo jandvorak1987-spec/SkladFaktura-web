@@ -114,6 +114,16 @@ interface InvoicesViewProps {
 }
 
 type StatusFilter = 'ALL' | InvoiceStatus | 'OVERDUE' | 'RECURRING' | 'NON_TAX' | 'SIMPLIFIED';
+
+interface NegativeStockWarningItem {
+  itemId: string;
+  name: string;
+  sku: string;
+  unit: string;
+  available: number;
+  invoiced: number;
+  after: number;
+}
 type InvoiceSortKey =
   | 'NUMBER_DESC'
   | 'NUMBER_ASC'
@@ -878,6 +888,7 @@ export function InvoicesView({
   const [bulkBusy, setBulkBusy] = useState(false);
   const [bulkZipBusy, setBulkZipBusy] = useState(false);
   const [fixingVatRounding, setFixingVatRounding] = useState(false);
+  const [negativeStockWarning, setNegativeStockWarning] = useState<NegativeStockWarningItem[] | null>(null);
   const [showLiveDraftPreview, setShowLiveDraftPreview] = useState(true);
   const [draftPreviewModalOpen, setDraftPreviewModalOpen] = useState(false);
   const [emailModalState, setEmailModalState] = useState<{
@@ -1141,12 +1152,18 @@ export function InvoicesView({
   const startDuplicateInvoice = (source: Invoice) => {
     const today = toIsoDate();
     const docType: InvoiceDocumentType = source.documentType || 'INVOICE';
+    // Storno nastaví deductedFromStock=false; u kopie stornované faktury se výchozí odpis
+    // odvodí z toho, zda má skladové položky.
+    const sourceMovedStock =
+      source.status === 'CANCELLED'
+        ? (source.items || []).some((i) => Boolean(i.inventoryItemId))
+        : source.deductedFromStock;
     populateFromInvoice(source, {
       docType,
       invNum: suggestNumberForType(docType),
       issue: today,
       due: addDaysIso(today, 14),
-      deduct: docType === 'INVOICE' ? source.deductedFromStock : docType === 'CREDIT_NOTE',
+      deduct: docType === 'INVOICE' ? sourceMovedStock : docType === 'CREDIT_NOTE',
       recurring: source.recurringInterval || 'NONE',
     });
   };
@@ -1568,14 +1585,24 @@ export function InvoicesView({
     if (!workspace || selectedBulkInvoices.length === 0 || bulkBusy) return;
     setBulkBusy(true);
     try {
-      const ids = selectedBulkInvoices.map((i) => i.id);
-      await bulkDeleteInvoices(workspace.id, ids);
-      if (selectedInvoiceId && ids.includes(selectedInvoiceId)) {
+      const deletedIds = selectedBulkInvoices
+        .filter((i) => i.status === 'CANCELLED')
+        .map((i) => i.id);
+      const { deletedCount, skippedCount } = await bulkDeleteInvoices(
+        workspace.id,
+        selectedBulkInvoices
+      );
+      if (selectedInvoiceId && deletedIds.includes(selectedInvoiceId)) {
         setSelectedInvoiceId(null);
       }
       setBulkDeleteOpen(false);
       setSelectedBulkIds(new Set());
-      notify(`Trvale smazáno ${ids.length} faktur.`, 'info');
+      notify(
+        skippedCount > 0
+          ? `Trvale smazáno ${deletedCount} stornovaných dokladů. Přeskočeno ${skippedCount} nestornovaných (smazat lze jen stornované doklady).`
+          : `Trvale smazáno ${deletedCount} dokladů.`,
+        'info'
+      );
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Hromadné smazání faktur selhalo.', 'error');
     } finally {
@@ -1984,39 +2011,12 @@ export function InvoicesView({
     setItems((prev) => prev.map((line, i) => (i === idx ? { ...line, ...patch } : line)));
   };
 
-  const handleIssueInvoice = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const executeSaveInvoice = async () => {
     if (!workspace || !activeCompany || isReadOnlyAccountant) return;
     const isSimplified = documentType === 'SIMPLIFIED';
     const resolvedClientName =
       clientName.trim() || (isSimplified ? 'Konečný zákazník (Prodejka)' : '');
-    if (!resolvedClientName) {
-      notify('Vyplňte název odběratele.', 'error');
-      return;
-    }
     const parsedFx = currency === 'CZK' ? 1 : Number(exchangeRate.replace(',', '.')) || 0;
-    if (currency !== 'CZK' && parsedFx <= 0) {
-      notify('Zadejte platný směnný kurz v Kč nebo jej načtěte z ČNB.', 'error');
-      return;
-    }
-    const totalWithVatCzk = round2(draftTotals.totalWithVat * parsedFx);
-    if (isSimplified && totalWithVatCzk > 10000) {
-      notify(
-        'Prodejka (zjednodušený daňový doklad) může být dle § 30a ZDPH max. do 10 000 Kč s DPH. Přepněte typ na standardní fakturu.',
-        'error'
-      );
-      return;
-    }
-
-    if (duplicateInvoiceConflict) {
-      notify(
-        duplicateInvoiceConflict.status === 'PAID'
-          ? `Číslo faktury ${invoiceNumber.trim()} již existuje a je uhrazeno (${duplicateInvoiceConflict.clientName}). Nelze jej znovu použít.`
-          : `Číslo dokladu ${invoiceNumber.trim()} již existuje (${duplicateInvoiceConflict.clientName}). Zvolte jiné číslo.`,
-        'error'
-      );
-      return;
-    }
 
     setSaving(true);
     try {
@@ -2116,7 +2116,85 @@ export function InvoicesView({
       notify(err instanceof Error ? err.message : 'Uložení dokladu selhalo.', 'error');
     } finally {
       setSaving(false);
+      setNegativeStockWarning(null);
     }
+  };
+
+  const handleIssueInvoice = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!workspace || !activeCompany || isReadOnlyAccountant) return;
+    const isSimplified = documentType === 'SIMPLIFIED';
+    const resolvedClientName =
+      clientName.trim() || (isSimplified ? 'Konečný zákazník (Prodejka)' : '');
+    if (!resolvedClientName) {
+      notify('Vyplňte název odběratele.', 'error');
+      return;
+    }
+    const parsedFx = currency === 'CZK' ? 1 : Number(exchangeRate.replace(',', '.')) || 0;
+    if (currency !== 'CZK' && parsedFx <= 0) {
+      notify('Zadejte platný směnný kurz v Kč nebo jej načtěte z ČNB.', 'error');
+      return;
+    }
+    const totalWithVatCzk = round2(draftTotals.totalWithVat * parsedFx);
+    if (isSimplified && totalWithVatCzk > 10000) {
+      notify(
+        'Prodejka (zjednodušený daňový doklad) může být dle § 30a ZDPH max. do 10 000 Kč s DPH. Přepněte typ na standardní fakturu.',
+        'error'
+      );
+      return;
+    }
+
+    if (duplicateInvoiceConflict) {
+      notify(
+        duplicateInvoiceConflict.status === 'PAID'
+          ? `Číslo faktury ${invoiceNumber.trim()} již existuje a je uhrazeno (${duplicateInvoiceConflict.clientName}). Nelze jej znovu použít.`
+          : `Číslo dokladu ${invoiceNumber.trim()} již existuje (${duplicateInvoiceConflict.clientName}). Zvolte jiné číslo.`,
+        'error'
+      );
+      return;
+    }
+
+    if (
+      mode === 'CREATE' &&
+      (documentType === 'INVOICE' || documentType === 'SIMPLIFIED') &&
+      deductFromStock
+    ) {
+      const invMap = new Map(inventory.map((i) => [i.id, i]));
+      const quantities = new Map<string, number>();
+      for (const line of items) {
+        if (line.name.trim().length === 0 || line.quantity <= 0) continue;
+        if (line.inventoryItemId && invMap.has(line.inventoryItemId)) {
+          quantities.set(
+            line.inventoryItemId,
+            round2((quantities.get(line.inventoryItemId) || 0) + round2(line.quantity))
+          );
+        }
+      }
+      const warnings: NegativeStockWarningItem[] = [];
+      for (const [itemId, qty] of quantities.entries()) {
+        const stockItem = invMap.get(itemId);
+        if (!stockItem) continue;
+        const available = round2(stockItem.quantity);
+        const after = round2(available - qty);
+        if (after < 0) {
+          warnings.push({
+            itemId,
+            name: stockItem.name,
+            sku: stockItem.sku,
+            unit: stockItem.unit || 'ks',
+            available,
+            invoiced: qty,
+            after,
+          });
+        }
+      }
+      if (warnings.length > 0) {
+        setNegativeStockWarning(warnings);
+        return;
+      }
+    }
+
+    await executeSaveInvoice();
   };
 
   const handleSendEmail = (inv: Invoice, isReminder: boolean) => {
@@ -2181,8 +2259,19 @@ export function InvoicesView({
   const handleCancel = async (inv: Invoice) => {
     if (!workspace) return;
     try {
-      await cancelInvoice(workspace.id, inv);
-      notify(`Faktura ${inv.invoiceNumber} byla stornována.`, 'info');
+      const result = await cancelInvoice(workspace.id, inv);
+      if (result.alreadyCancelled) {
+        notify(`Doklad ${inv.invoiceNumber} už byl stornován, nic se nezměnilo.`, 'info');
+      } else {
+        notify(
+          `Faktura ${inv.invoiceNumber} byla stornována.` +
+            (result.returnedItemCount > 0 ? ` Sklad upraven u ${result.returnedItemCount} položek.` : '') +
+            (result.releasedTransactionCount > 0
+              ? ` Uvolněno ${result.releasedTransactionCount} bankovních plateb k novému spárování.`
+              : ''),
+          'info'
+        );
+      }
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Storno selhalo.', 'error');
     }
@@ -3739,6 +3828,88 @@ export function InvoicesView({
                 palette={palette}
                 vatPayer={Boolean(activeCompany?.vatPayer)}
               />
+            </div>
+          </div>
+        )}
+
+        {/* Negative stock confirmation dialog */}
+        {negativeStockWarning && (
+          <div
+            className="no-print fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4"
+            onClick={() => {
+              if (!saving) setNegativeStockWarning(null);
+            }}
+          >
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="negative-stock-dialog-title"
+              className="w-full max-w-2xl bg-white border border-slate-200 rounded-xl p-6 space-y-4 shadow-xl"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-start gap-2.5 text-amber-700">
+                <AlertTriangle className="w-5 h-5 shrink-0 mt-0.5" />
+                <div>
+                  <h3 id="negative-stock-dialog-title" className="text-base font-semibold text-slate-900">
+                    Nedostatek zboží na skladu
+                  </h3>
+                  <p className="text-sm text-slate-600 mt-1">
+                    Po vystavení tohoto dokladu by u následujících položek došlo k zápornému stavu skladu. Opravdu chcete pokračovat?
+                  </p>
+                </div>
+              </div>
+
+              <div className="border border-slate-200 rounded-lg overflow-hidden max-h-72 overflow-y-auto">
+                <table className="w-full text-sm">
+                  <thead className="bg-slate-50 border-b border-slate-200 text-[11px] uppercase tracking-wider text-slate-500 sticky top-0">
+                    <tr>
+                      <th className="text-left font-medium px-3 py-2">Název</th>
+                      <th className="text-right font-medium px-3 py-2 whitespace-nowrap">Skladem</th>
+                      <th className="text-right font-medium px-3 py-2 whitespace-nowrap">Fakturováno</th>
+                      <th className="text-right font-medium px-3 py-2 whitespace-nowrap">Po vystavení</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {negativeStockWarning.map((row) => (
+                      <tr key={row.itemId}>
+                        <td className="px-3 py-2 text-slate-900">
+                          <div className="font-medium">{row.name}</div>
+                          {row.sku && <div className="text-[11px] font-mono text-slate-400">{row.sku}</div>}
+                        </td>
+                        <td className="px-3 py-2 text-right font-mono tabular-nums text-slate-700 whitespace-nowrap">
+                          {formatQty(row.available)} {row.unit}
+                        </td>
+                        <td className="px-3 py-2 text-right font-mono tabular-nums text-slate-900 whitespace-nowrap">
+                          {formatQty(row.invoiced)} {row.unit}
+                        </td>
+                        <td className="px-3 py-2 text-right font-mono font-semibold tabular-nums text-red-700 whitespace-nowrap">
+                          {formatQty(row.after)} {row.unit}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+
+              <div className="pt-2 flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={() => setNegativeStockWarning(null)}
+                  className="px-4 py-2 text-sm font-medium text-slate-600 hover:text-slate-900 disabled:opacity-60"
+                >
+                  Zrušit
+                </button>
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={() => void executeSaveInvoice()}
+                  className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-white bg-amber-600 hover:bg-amber-700 rounded-lg disabled:opacity-60"
+                >
+                  {saving && <Loader2 className="w-4 h-4 animate-spin" />}
+                  Vystavit i tak
+                </button>
+              </div>
             </div>
           </div>
         )}

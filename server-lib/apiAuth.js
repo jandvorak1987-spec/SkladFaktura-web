@@ -167,20 +167,37 @@ export async function verifyFirebaseIdToken(token, opts = {}) {
 // ---------------------------------------------------------------------------
 // Kontrola členství přes Firestore REST (vyhodnotí ji security rules)
 // ---------------------------------------------------------------------------
-export async function checkWorkspaceMembershipViaFirestore(workspaceId, idToken) {
+async function fetchWorkspaceDoc(databaseId, workspaceId, idToken) {
   const url =
     `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}` +
-    `/databases/${FIRESTORE_DATABASE_ID}/documents/workspaces/${encodeURIComponent(workspaceId)}` +
+    `/databases/${databaseId}/documents/workspaces/${encodeURIComponent(workspaceId)}` +
     '?mask.fieldPaths=memberEmails';
+  return httpsGet(url, { Authorization: `Bearer ${idToken}`, Accept: 'application/json' });
+}
+
+export async function checkWorkspaceMembershipViaFirestore(workspaceId, idToken) {
   let resp;
   try {
-    resp = await httpsGet(url, { Authorization: `Bearer ${idToken}`, Accept: 'application/json' });
+    resp = await fetchWorkspaceDoc(FIRESTORE_DATABASE_ID, workspaceId, idToken);
   } catch {
     return { ok: false, status: 503 };
   }
   if (resp.status === 200) return { ok: true };
   if (resp.status === 401) return { ok: false, status: 401 };
-  if (resp.status === 403 || resp.status === 404) return { ok: false, status: 403 };
+  if (resp.status === 403 || resp.status === 404) {
+    // Pravidla pojmenované DB vyžadují ověřený e-mail. Honza rozhodl, že
+    // stačí členství, proto záloha přes zrcadlo členů v (default) DB,
+    // jehož pravidla ověřený e-mail nevyžadují.
+    try {
+      const mirror = await fetchWorkspaceDoc('(default)', workspaceId, idToken);
+      if (mirror.status === 200) return { ok: true };
+      if (mirror.status === 401) return { ok: false, status: 401 };
+      if (mirror.status === 403 || mirror.status === 404) return { ok: false, status: 403 };
+      return { ok: false, status: 503 };
+    } catch {
+      return { ok: false, status: 503 };
+    }
+  }
   return { ok: false, status: 503 };
 }
 

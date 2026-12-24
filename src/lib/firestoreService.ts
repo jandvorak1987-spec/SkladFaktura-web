@@ -3,13 +3,18 @@ import {
   deleteDoc,
   doc,
   getDocs,
+  increment,
   query,
+  runTransaction,
   serverTimestamp,
   setDoc,
   updateDoc,
   where,
   writeBatch,
+  type DocumentData,
   type DocumentReference,
+  type Transaction,
+  type WriteBatch,
 } from 'firebase/firestore';
 import type { User } from 'firebase/auth';
 import type {
@@ -32,7 +37,15 @@ import type {
   TeamRole,
   Workspace,
 } from '../types';
-import { db, handleFirestoreError, OperationType } from './firebase';
+import { auth, db, handleFirestoreError, OperationType } from './firebase';
+import {
+  documentStockEffect,
+  movementTypeForDelta,
+  stockDeltasForCancel,
+  stockDeltasForEdit,
+  stockSignForDocumentType,
+} from './stockSign';
+import { invoiceDocIdForNumber, normalizeInvoiceNumber } from './invoiceDocId';
 import {
   addDaysIso,
   calculateInvoiceTotals,
@@ -2324,6 +2337,111 @@ export interface CreateInvoicePayload {
   items: InvoiceLineItem[];
 }
 
+/**
+ * Doménová chyba s českou hláškou pro uživatele. Na rozdíl od chyb Firestore se
+ * nebalí přes handleFirestoreError (ta by z ní udělala technický JSON).
+ */
+export class InvoiceOperationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'InvoiceOperationError';
+  }
+}
+
+function currentUserEmail(): string {
+  return (auth.currentUser?.email || '').trim().toLowerCase();
+}
+
+function invoiceNumberTakenMessage(invNum: string, clientName?: string, paid?: boolean): string {
+  const who = clientName ? ` (${clientName})` : '';
+  if (paid) {
+    return `Číslo faktury ${invNum} již existuje a je uhrazeno${who}. Nelze vystavit další doklad se stejným číslem.`;
+  }
+  return `Číslo dokladu ${invNum} již existuje${who}. Zvolte prosím jiné číslo.`;
+}
+
+/**
+ * Najde existující doklady firmy se stejným číslem přímo v databázi (ne jen v načteném
+ * okně seznamu). Starší doklady mají náhodné ID (ne deterministické podle čísla), proto se
+ * kontroluje i takto. Dotaz nelze provést uvnitř transakce, proto běží před ní. Porovnání je
+ * přesné na oříznuté číslo; varianty s jinou velikostí písmen hlídá klientská kontrola
+ * findDuplicateInvoiceNumber a deterministické ID dokladu.
+ * Když dotaz selže (offline, chybí index), vrátí null a spoléhá se na deterministické ID.
+ */
+async function findInvoicesWithNumberInDb(
+  workspaceId: string,
+  companyId: string,
+  invNum: string,
+  excludeInvoiceId?: string,
+): Promise<Array<{ id: string; status: string; clientName: string }> | null> {
+  const email = currentUserEmail();
+  if (!email) return null;
+  try {
+    const snap = await getDocs(
+      query(
+        collection(wsRoot(workspaceId), 'invoices'),
+        where('memberEmails', 'array-contains', email),
+        where('invoiceNumber', '==', invNum)
+      )
+    );
+    return snap.docs
+      .filter((d) => d.id !== excludeInvoiceId && String(d.data().companyId || '') === companyId)
+      .map((d) => ({
+        id: d.id,
+        status: String(d.data().status || ''),
+        clientName: String(d.data().clientName || ''),
+      }));
+  } catch (error) {
+    console.warn('Kontrola čísla dokladu dotazem selhala, spoléhám na deterministické ID dokladu:', error);
+    return null;
+  }
+}
+
+async function assertInvoiceNumberFreeInDb(
+  workspaceId: string,
+  companyId: string,
+  invNum: string,
+  excludeInvoiceId?: string,
+): Promise<void> {
+  const found = await findInvoicesWithNumberInDb(workspaceId, companyId, invNum, excludeInvoiceId);
+  if (found && found.length > 0) {
+    const paid = found.find((f) => f.status === 'PAID');
+    const hit = paid || found[0];
+    throw new InvoiceOperationError(invoiceNumberTakenMessage(invNum, hit.clientName, Boolean(paid)));
+  }
+}
+
+/**
+ * Doklad s deterministickým ID podle čísla (inv_{companyId}_{klíč}). Jeho existence znamená,
+ * že číslo je obsazené – viz invoiceDocId.ts. Nevyžaduje novou kolekci ani změnu pravidel.
+ */
+function invoiceNumberDocRef(workspaceId: string, companyId: string, invNum: string) {
+  return doc(wsRoot(workspaceId), 'invoices', invoiceDocIdForNumber(companyId, invNum));
+}
+
+/** Společné rozhraní zápisu pro WriteBatch i Transaction. */
+interface DocWriter {
+  set(ref: DocumentReference, data: DocumentData): void;
+  update(ref: DocumentReference, data: DocumentData): void;
+  delete(ref: DocumentReference): void;
+}
+
+function batchWriter(batch: WriteBatch): DocWriter {
+  return {
+    set: (ref, data) => void batch.set(ref, data),
+    update: (ref, data) => void batch.update(ref, data),
+    delete: (ref) => void batch.delete(ref),
+  };
+}
+
+function txWriter(tx: Transaction): DocWriter {
+  return {
+    set: (ref, data) => void tx.set(ref, data),
+    update: (ref, data) => void tx.update(ref, data),
+    delete: (ref) => void tx.delete(ref),
+  };
+}
+
 export async function issueInvoice(params: {
   workspace: Workspace;
   inventory: InventoryItem[];
@@ -2380,11 +2498,12 @@ export async function issueInvoice(params: {
 
   const paidImmediately = Boolean(payload.markPaidImmediately);
   const root = wsRoot(workspace.id);
-  const invRef = doc(collection(root, 'invoices'));
   const invNum = payload.invoiceNumber.trim().slice(0, 40);
   if (!invNum) {
     throw new Error('Vyplňte číslo dokladu.');
   }
+  // Deterministické ID podle čísla: druhý doklad se stejným číslem firmy nemůže vzniknout.
+  const invRef = invoiceNumberDocRef(workspace.id, company.id, invNum);
   if (params.existingCompanyInvoices && params.existingCompanyInvoices.length > 0) {
     const dup = findDuplicateInvoiceNumber(invNum, params.existingCompanyInvoices);
     if (dup) {
@@ -2410,99 +2529,99 @@ export async function issueInvoice(params: {
     .slice(0, 600);
   const packedNote = packInvoiceNoteWithIntro(payload.note, payload.introText);
 
-  const shouldMoveStock = Boolean(payload.deductFromStock) && docType !== 'QUOTE' && docType !== 'PROFORMA';
+  const stockSign = stockSignForDocumentType(docType);
+  const shouldMoveStock = Boolean(payload.deductFromStock) && stockSign !== 0;
 
-  const batch = writeBatch(db);
-  batch.set(invRef, {
-    workspaceId: workspace.id,
-    memberEmails: workspace.memberEmails,
-    companyId: company.id,
-    companyName: (company.name || 'Firma').slice(0, 160),
-    companyIco: company.ico.slice(0, 20),
-    companyDic: company.dic.slice(0, 24),
-    companyAddress: formatCompanyAddress(company).slice(0, 260),
-    companyBankAccount: company.bankAccount.slice(0, 40),
-    companyIban: (company.iban.trim() || czechAccountToIban(company.bankAccount) || '')
-      .replace(/\s+/g, '')
-      .toUpperCase()
-      .slice(0, 40),
-    invoiceNumber: invNum,
-    variableSymbol: vs,
-    documentType: docType,
-    reverseCharge: isReverseCharge,
-    relatedInvoiceNumber: (payload.relatedInvoiceNumber || '').trim().slice(0, 40),
-    recurringInterval: payload.recurringInterval || 'NONE',
-    reminderCount: 0,
-    lastReminderDate: '',
-    clientEmail: (payload.clientEmail || '').trim().slice(0, 160),
-    issueDate: payload.issueDate.slice(0, 20),
-    taxDate: payload.taxDate.slice(0, 20),
-    dueDate: payload.dueDate.slice(0, 20),
-    paymentMethod: payload.paymentMethod,
-    status: paidImmediately ? 'PAID' : 'ISSUED',
-    clientId: payload.clientId.slice(0, 64),
-    clientName: resolvedClientName,
-    clientIco: payload.clientIco.trim().slice(0, 20),
-    clientDic: payload.clientDic.trim().slice(0, 24),
-    clientStreet: payload.clientStreet.trim().slice(0, 200),
-    clientCity: payload.clientCity.trim().slice(0, 120),
-    clientZip: payload.clientZip.trim().slice(0, 20),
-    currency,
-    exchangeRate,
-    legalNotice,
-    sentAt: '',
-    totalWithoutVat: totals.totalWithoutVat,
-    totalVat: totals.totalVat,
-    totalWithVat: totals.totalWithVat,
-    paidAmount: paidImmediately ? totals.totalWithVat : 0,
-    paidDate: paidImmediately ? payload.issueDate.slice(0, 20) : '',
-    matchedTransactionId: '',
-    note: packedNote,
-    deductedFromStock: shouldMoveStock,
-    exportedToPohoda: false,
-    invoiceTemplate: payload.invoiceTemplate || company.invoiceTemplate || 'CLASSIC',
-    items: cleanItems,
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
-  });
+  // Číslo: deterministické ID (atomicky v transakci) + dotaz na starší doklady s náhodným ID
+  // (před transakcí).
+  const companyRef = doc(root, 'companies', company.id);
+  await assertInvoiceNumberFreeInDb(workspace.id, company.id, invNum);
 
-  // Increment company nextInvoiceNumber atomically only for standard tax invoices
-  if (docType === 'INVOICE') {
-    batch.update(doc(root, 'companies', company.id), {
-      nextInvoiceNumber: Math.min(9999999, Math.max(1, Math.floor(extractNextCompanyCounter(company, invNum)))),
+  const invMap = new Map(inventory.map((i) => [i.id, i]));
+  const stockEffect = documentStockEffect(docType, shouldMoveStock, cleanItems, new Set(invMap.keys()));
+
+  const writeInvoice = (w: DocWriter, freshCompany: Partial<Company> | null) => {
+    w.set(invRef, {
+      workspaceId: workspace.id,
+      memberEmails: workspace.memberEmails,
+      companyId: company.id,
+      companyName: (company.name || 'Firma').slice(0, 160),
+      companyIco: company.ico.slice(0, 20),
+      companyDic: company.dic.slice(0, 24),
+      companyAddress: formatCompanyAddress(company).slice(0, 260),
+      companyBankAccount: company.bankAccount.slice(0, 40),
+      companyIban: (company.iban.trim() || czechAccountToIban(company.bankAccount) || '')
+        .replace(/\s+/g, '')
+        .toUpperCase()
+        .slice(0, 40),
+      invoiceNumber: invNum,
+      variableSymbol: vs,
+      documentType: docType,
+      reverseCharge: isReverseCharge,
+      relatedInvoiceNumber: (payload.relatedInvoiceNumber || '').trim().slice(0, 40),
+      recurringInterval: payload.recurringInterval || 'NONE',
+      reminderCount: 0,
+      lastReminderDate: '',
+      clientEmail: (payload.clientEmail || '').trim().slice(0, 160),
+      issueDate: payload.issueDate.slice(0, 20),
+      taxDate: payload.taxDate.slice(0, 20),
+      dueDate: payload.dueDate.slice(0, 20),
+      paymentMethod: payload.paymentMethod,
+      status: paidImmediately ? 'PAID' : 'ISSUED',
+      clientId: payload.clientId.slice(0, 64),
+      clientName: resolvedClientName,
+      clientIco: payload.clientIco.trim().slice(0, 20),
+      clientDic: payload.clientDic.trim().slice(0, 24),
+      clientStreet: payload.clientStreet.trim().slice(0, 200),
+      clientCity: payload.clientCity.trim().slice(0, 120),
+      clientZip: payload.clientZip.trim().slice(0, 20),
+      currency,
+      exchangeRate,
+      legalNotice,
+      sentAt: '',
+      totalWithoutVat: totals.totalWithoutVat,
+      totalVat: totals.totalVat,
+      totalWithVat: totals.totalWithVat,
+      paidAmount: paidImmediately ? totals.totalWithVat : 0,
+      paidDate: paidImmediately ? payload.issueDate.slice(0, 20) : '',
+      matchedTransactionId: '',
+      note: packedNote,
+      deductedFromStock: shouldMoveStock,
+      exportedToPohoda: false,
+      invoiceTemplate: payload.invoiceTemplate || company.invoiceTemplate || 'CLASSIC',
+      items: cleanItems,
+      createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
-  }
 
-  // Deduct stock (INVOICE / SIMPLIFIED) or return stock (CREDIT_NOTE) atomically
-  if (shouldMoveStock) {
-    const isCreditNote = docType === 'CREDIT_NOTE';
-    const invMap = new Map(inventory.map((i) => [i.id, i]));
-    const quantities = new Map<string, number>();
-    for (const line of cleanItems) {
-      if (line.inventoryItemId && invMap.has(line.inventoryItemId)) {
-        quantities.set(
-          line.inventoryItemId,
-          (quantities.get(line.inventoryItemId) || 0) + line.quantity
-        );
-      }
-    }
-
-    for (const [itemId, qty] of quantities.entries()) {
-      const stockItem = invMap.get(itemId);
-      if (!stockItem) continue;
-      const delta = isCreditNote ? round2(qty) : -round2(qty);
-      batch.update(doc(root, 'inventory', itemId), {
-        quantity: round2(stockItem.quantity + delta),
+    // Číselná řada se posouvá jen u běžných faktur, z čerstvě načtené firmy v transakci.
+    if (freshCompany) {
+      const counterSource = {
+        invoicePrefix: freshCompany.invoicePrefix ?? company.invoicePrefix,
+        nextInvoiceNumber: freshCompany.nextInvoiceNumber ?? company.nextInvoiceNumber,
+      };
+      w.update(companyRef, {
+        nextInvoiceNumber: Math.min(9999999, Math.max(1, Math.floor(extractNextCompanyCounter(counterSource, invNum)))),
         updatedAt: serverTimestamp(),
       });
-      const refPrefix = isCreditNote ? 'DOB' : isSimplified ? 'PRO' : 'FA';
-      const notePrefix = isCreditNote
-        ? 'Vratka z dobropisu'
-        : isSimplified
-          ? 'Prodejka'
-          : 'Výdej k faktuře';
-      batch.set(doc(collection(root, 'stockMovements')), {
+    }
+
+    // Pohyb skladu podle znaménka typu dokladu; stav se mění přes increment (bez přepisu).
+    const isCreditNote = docType === 'CREDIT_NOTE';
+    const refPrefix = isCreditNote ? 'DOB' : isSimplified ? 'PRO' : 'FA';
+    const notePrefix = isCreditNote
+      ? 'Vratka z dobropisu'
+      : isSimplified
+        ? 'Prodejka'
+        : 'Výdej k faktuře';
+    for (const [itemId, delta] of stockEffect) {
+      const stockItem = invMap.get(itemId);
+      if (!stockItem) continue;
+      w.update(doc(root, 'inventory', itemId), {
+        quantity: increment(delta),
+        updatedAt: serverTimestamp(),
+      });
+      w.set(doc(collection(root, 'stockMovements')), {
         workspaceId: workspace.id,
         memberEmails: workspace.memberEmails,
         itemId,
@@ -2510,7 +2629,7 @@ export async function issueInvoice(params: {
         itemSku: stockItem.sku.slice(0, 64),
         warehouseId: stockItem.warehouseId || 'shared_main',
         companyId: company.id,
-        movementType: isCreditNote ? 'RECEIPT' : 'ISSUE',
+        movementType: movementTypeForDelta(delta),
         quantityDelta: delta,
         unit: stockItem.unit.slice(0, 20),
         unitPrice: stockItem.salePrice,
@@ -2519,12 +2638,31 @@ export async function issueInvoice(params: {
         createdAt: serverTimestamp(),
       });
     }
-  }
+  };
 
   try {
-    await batch.commit();
+    await runTransaction(db, async (tx) => {
+      const existingSnap = await tx.get(invRef);
+      if (existingSnap.exists()) {
+        const taken = existingSnap.data() as Partial<Invoice>;
+        throw new InvoiceOperationError(
+          invoiceNumberTakenMessage(
+            String(taken.invoiceNumber || invNum),
+            String(taken.clientName || ''),
+            taken.status === 'PAID'
+          )
+        );
+      }
+      let freshCompany: Partial<Company> | null = null;
+      if (docType === 'INVOICE') {
+        const companySnap = await tx.get(companyRef);
+        freshCompany = companySnap.exists() ? (companySnap.data() as Partial<Company>) : {};
+      }
+      writeInvoice(txWriter(tx), freshCompany);
+    });
     return invRef.id;
   } catch (error) {
+    if (error instanceof InvoiceOperationError) throw error;
     handleFirestoreError(error, OperationType.CREATE, invRef.path);
   }
 }
@@ -2593,49 +2731,32 @@ export async function editInvoice(params: {
   }
   const vs = (payload.variableSymbol.trim() || invNum.replace(/\D/g, '')).slice(0, 20);
 
-  // Compute inventory delta (oldDeducted - newDeducted): positive = return to stock, negative = additional issue
+  // Změna skladu = nový vliv dokladu − starý vliv (znaménko podle typu dokladu).
+  // Pokrývá i dobropis (dřív opačný směr) a změnu typu dokladu.
   const invMap = new Map(inventory.map((i) => [i.id, i]));
-  const oldDeducted = new Map<string, number>();
-  if (originalInvoice.deductedFromStock) {
-    for (const line of originalInvoice.items) {
-      if (line.inventoryItemId && invMap.has(line.inventoryItemId)) {
-        oldDeducted.set(
-          line.inventoryItemId,
-          (oldDeducted.get(line.inventoryItemId) || 0) + line.quantity
-        );
-      }
-    }
-  }
-  const newDeducted = new Map<string, number>();
-  if (payload.deductFromStock) {
-    for (const line of cleanItems) {
-      if (line.inventoryItemId && invMap.has(line.inventoryItemId)) {
-        newDeducted.set(
-          line.inventoryItemId,
-          (newDeducted.get(line.inventoryItemId) || 0) + line.quantity
-        );
-      }
-    }
-  }
-
-  const allItemIds = new Set([...oldDeducted.keys(), ...newDeducted.keys()]);
+  const newMovesStock = Boolean(payload.deductFromStock) && stockSignForDocumentType(docType) !== 0;
+  const stockDeltas = stockDeltasForEdit(
+    {
+      documentType: originalInvoice.documentType || 'INVOICE',
+      movesStock: Boolean(originalInvoice.deductedFromStock),
+      lines: originalInvoice.items || [],
+    },
+    { documentType: docType, movesStock: newMovesStock, lines: cleanItems },
+    new Set(invMap.keys())
+  );
   const stockAdjustments: Array<{ item: InventoryItem; delta: number }> = [];
-  for (const itemId of allItemIds) {
+  for (const [itemId, delta] of stockDeltas) {
     const stockItem = invMap.get(itemId);
-    if (!stockItem) continue;
-    const delta = round2((oldDeducted.get(itemId) || 0) - (newDeducted.get(itemId) || 0));
-    if (delta !== 0) {
-      stockAdjustments.push({ item: stockItem, delta });
-    }
+    if (stockItem) stockAdjustments.push({ item: stockItem, delta });
   }
 
-  const applyStockDeltas = (batch: ReturnType<typeof writeBatch>) => {
+  const applyStockDeltas = (w: DocWriter) => {
     for (const { item: stockItem, delta } of stockAdjustments) {
-      batch.update(doc(root, 'inventory', stockItem.id), {
-        quantity: round2(stockItem.quantity + delta),
+      w.update(doc(root, 'inventory', stockItem.id), {
+        quantity: increment(delta),
         updatedAt: serverTimestamp(),
       });
-      batch.set(doc(collection(root, 'stockMovements')), {
+      w.set(doc(collection(root, 'stockMovements')), {
         workspaceId: workspace.id,
         memberEmails: workspace.memberEmails,
         itemId: stockItem.id,
@@ -2643,7 +2764,7 @@ export async function editInvoice(params: {
         itemSku: stockItem.sku.slice(0, 64),
         warehouseId: stockItem.warehouseId || 'shared_main',
         companyId: company.id,
-        movementType: delta > 0 ? 'RECEIPT' : 'ISSUE',
+        movementType: movementTypeForDelta(delta),
         quantityDelta: delta,
         unit: stockItem.unit.slice(0, 20),
         unitPrice: stockItem.salePrice,
@@ -2653,6 +2774,22 @@ export async function editInvoice(params: {
       });
     }
   };
+
+  // Unikátnost čísla při úpravě: doklad si nechává své ID. Při změně čísla se kromě dotazu
+  // na starší doklady v transakci přečte doklad s deterministickým ID nového čísla – když
+  // existuje a není to tento doklad, číslo je obsazené. Přejmenovaný doklad pro nové číslo
+  // žádný záznam o obsazení nevytváří (známé omezení, hlídá ho jen dotaz).
+  const numberCompanyId = originalInvoice.companyId || company.id;
+  const numberChanged =
+    normalizeInvoiceNumber(invNum) !== normalizeInvoiceNumber(originalInvoice.invoiceNumber || '');
+  const newNumberRef = invoiceNumberDocRef(workspace.id, numberCompanyId, invNum);
+  if (numberChanged) {
+    await assertInvoiceNumberFreeInDb(workspace.id, numberCompanyId, invNum, originalInvoice.id);
+  }
+  const numberTakenError = () =>
+    new InvoiceOperationError(
+      `Číslo dokladu ${invNum} je již použité jiným dokladem. Zvolte prosím jiné číslo.`
+    );
 
   const currency =
     (payload.currency || originalInvoice.currency || 'CZK').trim().toUpperCase().slice(0, 3) || 'CZK';
@@ -2703,7 +2840,7 @@ export async function editInvoice(params: {
     totalVat: recomputedTotals.totalVat,
     totalWithVat: recomputedTotals.totalWithVat,
     note: packedNote,
-    deductedFromStock: Boolean(payload.deductFromStock),
+    deductedFromStock: newMovesStock,
     invoiceTemplate: payload.invoiceTemplate || company.invoiceTemplate || 'CLASSIC',
     items: cleanItems,
     updatedAt: serverTimestamp(),
@@ -2712,12 +2849,28 @@ export async function editInvoice(params: {
   // Attempt 1: Direct update (works for ALL team members once Firestore rules allow direct invoice editing)
   const oldRef = doc(root, 'invoices', originalInvoice.id);
   try {
-    const directBatch = writeBatch(db);
-    directBatch.update(oldRef, editableFields);
-    applyStockDeltas(directBatch);
-    await directBatch.commit();
+    if (numberChanged) {
+      // Změna čísla potřebuje čtení dokladu s deterministickým ID nového čísla → transakce.
+      await runTransaction(db, async (tx) => {
+        const takenSnap = await tx.get(newNumberRef);
+        if (takenSnap.exists() && takenSnap.id !== originalInvoice.id) {
+          throw numberTakenError();
+        }
+        const w = txWriter(tx);
+        w.update(oldRef, editableFields);
+        applyStockDeltas(w);
+      });
+    } else {
+      // Číslo beze změny: obyčejný batch (funguje i offline).
+      const directBatch = writeBatch(db);
+      const w = batchWriter(directBatch);
+      w.update(oldRef, editableFields);
+      applyStockDeltas(w);
+      await directBatch.commit();
+    }
     return originalInvoice.id;
   } catch (error) {
+    if (error instanceof InvoiceOperationError) throw error;
     const msg = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
     const isPerm = msg.includes('permission') || msg.includes('insufficient');
     if (!isPerm) {
@@ -2731,47 +2884,64 @@ export async function editInvoice(params: {
     }
   }
 
-  // Attempt 2: Admin atomic delete + recreate fallback (preserves all newer Android fields)
-  const newRef = doc(collection(root, 'invoices'));
-  const replaceBatch = writeBatch(db);
-  replaceBatch.delete(oldRef);
+  // Attempt 2: Admin atomic delete + recreate fallback (preserves all newer Android fields).
+  // Náhrada musí dostat nové ID (smazání + zápis na stejné ID je pro pravidla update). Pokud to
+  // jde, použije se deterministické ID čísla (doklad tím získá záznam o obsazení čísla).
   const { id: _ignoredId, introText: _ignoredIntro, ...originalFields } = originalInvoice as Invoice & Record<string, unknown>;
-  replaceBatch.set(newRef, {
-    ...originalFields,
-    workspaceId: workspace.id,
-    memberEmails: workspace.memberEmails,
-    companyId: originalInvoice.companyId || company.id,
-    companyName: (originalInvoice.companyName || company.name || 'Firma').slice(0, 160),
-    companyIco: (originalInvoice.companyIco || company.ico).slice(0, 20),
-    companyDic: (originalInvoice.companyDic || company.dic).slice(0, 25),
-    companyAddress: (originalInvoice.companyAddress || formatCompanyAddress(company)).slice(0, 260),
-    companyBankAccount: (originalInvoice.companyBankAccount || company.bankAccount).slice(0, 40),
-    companyIban: (originalInvoice.companyIban || company.iban).slice(0, 40),
-    ...editableFields,
-    status: originalInvoice.status,
-    currency: originalInvoice.currency || 'CZK',
-    paidAmount: originalInvoice.paidAmount || 0,
-    paidDate: originalInvoice.paidDate || '',
-    matchedTransactionId: originalInvoice.matchedTransactionId || '',
-    exportedToPohoda: Boolean(originalInvoice.exportedToPohoda),
-    createdAt: originalInvoice.createdAt || serverTimestamp(),
-  });
-
-  if (originalInvoice.matchedTransactionId) {
-    replaceBatch.update(doc(root, 'bankTransactions', originalInvoice.matchedTransactionId), {
-      matchedInvoiceId: newRef.id,
-      matchedInvoiceNumber: invNum,
-      matchStatus: 'MATCHED',
-      updatedAt: serverTimestamp(),
+  const writeReplacement = (w: DocWriter, newRef: DocumentReference) => {
+    w.delete(oldRef);
+    w.set(newRef, {
+      ...originalFields,
+      workspaceId: workspace.id,
+      memberEmails: workspace.memberEmails,
+      companyId: originalInvoice.companyId || company.id,
+      companyName: (originalInvoice.companyName || company.name || 'Firma').slice(0, 160),
+      companyIco: (originalInvoice.companyIco || company.ico).slice(0, 20),
+      companyDic: (originalInvoice.companyDic || company.dic).slice(0, 25),
+      companyAddress: (originalInvoice.companyAddress || formatCompanyAddress(company)).slice(0, 260),
+      companyBankAccount: (originalInvoice.companyBankAccount || company.bankAccount).slice(0, 40),
+      companyIban: (originalInvoice.companyIban || company.iban).slice(0, 40),
+      ...editableFields,
+      status: originalInvoice.status,
+      currency: originalInvoice.currency || 'CZK',
+      paidAmount: originalInvoice.paidAmount || 0,
+      paidDate: originalInvoice.paidDate || '',
+      matchedTransactionId: originalInvoice.matchedTransactionId || '',
+      exportedToPohoda: Boolean(originalInvoice.exportedToPohoda),
+      createdAt: originalInvoice.createdAt || serverTimestamp(),
     });
-  }
 
-  applyStockDeltas(replaceBatch);
+    if (originalInvoice.matchedTransactionId) {
+      w.update(doc(root, 'bankTransactions', originalInvoice.matchedTransactionId), {
+        matchedInvoiceId: newRef.id,
+        matchedInvoiceNumber: invNum,
+        matchStatus: 'MATCHED',
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    applyStockDeltas(w);
+  };
 
   try {
-    await replaceBatch.commit();
-    return newRef.id;
+    // Transakce kvůli kontrole obsazení čísla (deterministické ID).
+    return await runTransaction(db, async (tx) => {
+      let targetRef: DocumentReference = doc(collection(root, 'invoices'));
+      if (newNumberRef.id !== originalInvoice.id) {
+        const takenSnap = await tx.get(newNumberRef);
+        if (!takenSnap.exists()) {
+          targetRef = newNumberRef;
+        } else if (numberChanged) {
+          throw numberTakenError();
+        }
+        // Číslo beze změny a deterministické ID už patří jinému (historickému) dokladu se stejným
+        // číslem: úprava nesmí selhat, náhrada dostane náhodné ID jako dřív.
+      }
+      writeReplacement(txWriter(tx), targetRef);
+      return targetRef.id;
+    });
   } catch (error) {
+    if (error instanceof InvoiceOperationError) throw error;
     console.error('editInvoice fallback error:', error);
     const errText = error instanceof Error ? error.message : String(error);
     throw new Error(`Nepodařilo se uložit úpravu faktury: ${errText}`);
@@ -2808,17 +2978,131 @@ export async function markInvoiceUnpaid(workspaceId: string, invoice: Invoice): 
   }
 }
 
-export async function cancelInvoice(workspaceId: string, invoice: Invoice): Promise<void> {
+export interface CancelInvoiceResult {
+  /** Doklad už byl stornovaný – nic se nezměnilo. */
+  alreadyCancelled: boolean;
+  /** Počet skladových položek, jejichž stav se stornem změnil. */
+  returnedItemCount: number;
+  /** Počet bankovních transakcí vrácených do stavu UNMATCHED. */
+  releasedTransactionCount: number;
+}
+
+/**
+ * Storno dokladu – proběhne právě jednou:
+ * - v transakci přečte doklad; když je už CANCELLED, nic nedělá (žádné nové pole – stačí status),
+ * - vrátí opačný skladový vliv dokladu (faktura/prodejka → příjem, dobropis → výdej)
+ *   přes increment s pohybem „Storno dokladu {číslo}“,
+ * - uvolní spárované bankovní transakce (matchedInvoiceId) zpět na UNMATCHED,
+ * - nastaví status CANCELLED a deductedFromStock=false (sklad už doklad neovlivňuje).
+ * Historická storna (CANCELLED, deductedFromStock=true, sklad nevrácen) se neopravují.
+ * Uhrazená částka a datum úhrady zůstávají beze změny (jako dřív).
+ */
+export async function cancelInvoice(workspaceId: string, invoice: Invoice): Promise<CancelInvoiceResult> {
+  const root = wsRoot(workspaceId);
+  const invRef = doc(root, 'invoices', invoice.id);
   const path = `workspaces/${workspaceId}/invoices/${invoice.id}`;
+
+  // Kandidáti spárovaných transakcí (dotaz nejde v transakci, v ní se každá znovu ověří).
+  const candidateTxIds = new Set<string>();
+  if (invoice.matchedTransactionId) candidateTxIds.add(invoice.matchedTransactionId);
+  const email = currentUserEmail();
+  if (email) {
+    try {
+      const snap = await getDocs(
+        query(
+          collection(root, 'bankTransactions'),
+          where('memberEmails', 'array-contains', email),
+          where('matchedInvoiceId', '==', invoice.id)
+        )
+      );
+      snap.docs.forEach((d) => candidateTxIds.add(d.id));
+    } catch (error) {
+      console.warn('Dohledání spárovaných transakcí selhalo, uvolním jen matchedTransactionId:', error);
+    }
+  }
+
   try {
-    await updateDoc(doc(wsRoot(workspaceId), 'invoices', invoice.id), {
-      status: 'CANCELLED',
-      paidAmount: invoice.paidAmount,
-      paidDate: invoice.paidDate,
-      matchedTransactionId: invoice.matchedTransactionId || '',
-      updatedAt: serverTimestamp(),
+    return await runTransaction(db, async (tx): Promise<CancelInvoiceResult> => {
+      const snap = await tx.get(invRef);
+      if (!snap.exists()) {
+        throw new InvoiceOperationError('Doklad už neexistuje, nelze jej stornovat.');
+      }
+      const data = snap.data() as Partial<Invoice>;
+      if (data.status === 'CANCELLED') {
+        return { alreadyCancelled: true, returnedItemCount: 0, releasedTransactionCount: 0 };
+      }
+
+      const invNum = String(data.invoiceNumber || invoice.invoiceNumber || '');
+      const memberEmails = Array.isArray(data.memberEmails) ? data.memberEmails : invoice.memberEmails;
+      const deltas = stockDeltasForCancel(
+        data.documentType,
+        Boolean(data.deductedFromStock),
+        Array.isArray(data.items) ? data.items : []
+      );
+
+      // Všechna čtení před zápisy.
+      const itemSnaps = await Promise.all(
+        [...deltas.keys()].map(async (itemId) => ({
+          itemId,
+          delta: deltas.get(itemId) || 0,
+          snap: await tx.get(doc(root, 'inventory', itemId)),
+        }))
+      );
+      const txSnaps = await Promise.all(
+        [...candidateTxIds].map((id) => tx.get(doc(root, 'bankTransactions', id)))
+      );
+
+      let returnedItemCount = 0;
+      for (const { itemId, delta, snap: itemSnap } of itemSnaps) {
+        if (!itemSnap.exists() || delta === 0) continue; // smazaná položka – není kam vracet
+        const item = itemSnap.data() as Partial<InventoryItem>;
+        tx.update(itemSnap.ref, {
+          quantity: increment(delta),
+          updatedAt: serverTimestamp(),
+        });
+        tx.set(doc(collection(root, 'stockMovements')), {
+          workspaceId,
+          memberEmails,
+          itemId,
+          itemName: (item.name || 'Položka').slice(0, 200),
+          itemSku: (item.sku || '').slice(0, 64),
+          warehouseId: item.warehouseId || 'shared_main',
+          companyId: String(data.companyId || invoice.companyId || ''),
+          movementType: movementTypeForDelta(delta),
+          quantityDelta: delta,
+          unit: (item.unit || 'ks').slice(0, 20),
+          unitPrice: Math.max(0, Number(item.salePrice) || 0),
+          documentRef: `Storno ${invNum}`.slice(0, 100),
+          note: `Storno dokladu ${invNum}`.slice(0, 300),
+          createdAt: serverTimestamp(),
+        });
+        returnedItemCount++;
+      }
+
+      let releasedTransactionCount = 0;
+      for (const txSnap of txSnaps) {
+        if (!txSnap.exists()) continue;
+        if (String(txSnap.data().matchedInvoiceId || '') !== invoice.id) continue;
+        tx.update(txSnap.ref, {
+          matchedInvoiceId: '',
+          matchedInvoiceNumber: '',
+          matchStatus: 'UNMATCHED',
+          updatedAt: serverTimestamp(),
+        });
+        releasedTransactionCount++;
+      }
+
+      tx.update(invRef, {
+        status: 'CANCELLED',
+        matchedTransactionId: '',
+        deductedFromStock: false,
+        updatedAt: serverTimestamp(),
+      });
+
+      return { alreadyCancelled: false, returnedItemCount, releasedTransactionCount };
     });
   } catch (error) {
+    if (error instanceof InvoiceOperationError) throw error;
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
 }
@@ -2915,6 +3199,21 @@ export async function bulkUpdateInvoices(
   patch: BulkInvoicePatch
 ): Promise<void> {
   if (targetInvoices.length === 0) return;
+
+  // Hromadné storno jde stejnou cestou jako cancelInvoice (vrací sklad, uvolní banku,
+  // právě jednou). Ostatní pole patche se zapíší běžným hromadným zápisem.
+  if (patch.status === 'CANCELLED') {
+    const { status: _status, paidDate: _paidDate, ...rest } = patch;
+    if (Object.values(rest).some((v) => v !== undefined)) {
+      await bulkUpdateInvoices(workspaceId, targetInvoices, rest);
+    }
+    for (const inv of targetInvoices) {
+      if (inv.status === 'CANCELLED') continue;
+      await cancelInvoice(workspaceId, inv);
+    }
+    return;
+  }
+
   const root = wsRoot(workspaceId);
   try {
     for (let i = 0; i < targetInvoices.length; i += 400) {
@@ -2924,7 +3223,8 @@ export async function bulkUpdateInvoices(
           updatedAt: serverTimestamp(),
         };
 
-        if (patch.status !== undefined) {
+        // Stornovaný doklad nelze hromadně „odstornovat“ (sklad už byl vrácen).
+        if (patch.status !== undefined && inv.status !== 'CANCELLED') {
           updates.status = patch.status;
           if (patch.status === 'PAID') {
             updates.paidAmount = round2(inv.totalWithVat || 0);
@@ -2978,20 +3278,30 @@ export async function bulkUpdateInvoices(
   }
 }
 
+export interface BulkDeleteInvoicesResult {
+  deletedCount: number;
+  /** Doklady přeskočené, protože nejsou stornované. */
+  skippedCount: number;
+}
+
+/** Trvale smaže jen stornované doklady; ostatní přeskočí a vrátí jejich počet. */
 export async function bulkDeleteInvoices(
   workspaceId: string,
-  invoiceIds: string[]
-): Promise<void> {
-  if (invoiceIds.length === 0) return;
+  invoices: Invoice[]
+): Promise<BulkDeleteInvoicesResult> {
+  const deletable = invoices.filter((inv) => inv.status === 'CANCELLED');
+  const skippedCount = invoices.length - deletable.length;
+  if (deletable.length === 0) return { deletedCount: 0, skippedCount };
   const root = wsRoot(workspaceId);
   try {
-    for (let i = 0; i < invoiceIds.length; i += 400) {
+    for (let i = 0; i < deletable.length; i += 400) {
       const batch = writeBatch(db);
-      invoiceIds.slice(i, i + 400).forEach((id) => {
-        batch.delete(doc(root, 'invoices', id));
+      deletable.slice(i, i + 400).forEach((inv) => {
+        batch.delete(doc(root, 'invoices', inv.id));
       });
       await batch.commit();
     }
+    return { deletedCount: deletable.length, skippedCount };
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, `workspaces/${workspaceId}/invoices`);
   }
@@ -3027,12 +3337,14 @@ export async function importAndMatchBankTransactions(params: {
           const idx = remainingUnpaid.findIndex((inv) => inv.id === matched.id);
           if (idx >= 0) remainingUnpaid.splice(idx, 1);
 
-          const newPaid = round2(Math.max(0, matched.paidAmount + Math.max(0, tx.amount)));
+          const paidIncrement = round2(Math.max(0, tx.amount));
+          // Stav úhrady jen odhadem z načtených dat; částka se přičítá atomicky (increment).
+          const newPaid = round2(Math.max(0, matched.paidAmount + paidIncrement));
           const fullyPaid = newPaid + 1.0 >= matched.totalWithVat;
 
           batch.update(doc(root, 'invoices', matched.id), {
             status: fullyPaid ? 'PAID' : 'ISSUED',
-            paidAmount: newPaid,
+            paidAmount: increment(paidIncrement),
             paidDate: tx.date.slice(0, 20),
             matchedTransactionId: txRef.id,
             updatedAt: serverTimestamp(),
@@ -3084,7 +3396,8 @@ export async function pairTransactionToInvoice(params: {
 }): Promise<void> {
   const { workspaceId, tx, invoice } = params;
   const root = wsRoot(workspaceId);
-  const newPaid = round2(Math.max(0, invoice.paidAmount + Math.max(0, tx.amount)));
+  const paidIncrement = round2(Math.max(0, tx.amount));
+  const newPaid = round2(Math.max(0, invoice.paidAmount + paidIncrement));
   const fullyPaid = newPaid + 1.0 >= invoice.totalWithVat;
 
   const batch = writeBatch(db);
@@ -3096,7 +3409,7 @@ export async function pairTransactionToInvoice(params: {
   });
   batch.update(doc(root, 'invoices', invoice.id), {
     status: fullyPaid ? 'PAID' : 'ISSUED',
-    paidAmount: newPaid,
+    paidAmount: increment(paidIncrement),
     paidDate: (tx.date || toIsoDate()).slice(0, 20),
     matchedTransactionId: tx.id,
     updatedAt: serverTimestamp(),
@@ -3166,7 +3479,8 @@ export async function autoMatchUnmatchedTransactionsByVs(params: {
     for (let i = 0; i < pairs.length; i += 180) {
       const batch = writeBatch(db);
       for (const { tx, inv } of pairs.slice(i, i + 180)) {
-        const newPaid = round2(Math.max(0, inv.paidAmount + tx.amount));
+        const paidIncrement = round2(Math.max(0, tx.amount));
+        const newPaid = round2(Math.max(0, inv.paidAmount + paidIncrement));
         const fullyPaid = newPaid + 1.0 >= inv.totalWithVat;
         batch.update(doc(root, 'bankTransactions', tx.id), {
           matchedInvoiceId: inv.id,
@@ -3176,7 +3490,7 @@ export async function autoMatchUnmatchedTransactionsByVs(params: {
         });
         batch.update(doc(root, 'invoices', inv.id), {
           status: fullyPaid ? 'PAID' : 'ISSUED',
-          paidAmount: newPaid,
+          paidAmount: increment(paidIncrement),
           paidDate: (tx.date || toIsoDate()).slice(0, 20),
           matchedTransactionId: tx.id,
           updatedAt: serverTimestamp(),

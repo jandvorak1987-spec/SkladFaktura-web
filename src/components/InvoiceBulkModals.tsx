@@ -287,7 +287,12 @@ export function InvoiceBulkDeleteModal({
   onConfirm,
 }: InvoiceBulkDeleteModalProps) {
   const nonCancelledCount = selectedInvoices.filter((i) => i.status !== 'CANCELLED').length;
-  const stockDeductedCount = selectedInvoices.filter((i) => i.deductedFromStock).length;
+  const deletableCount = selectedInvoices.length - nonCancelledCount;
+  // Nové storno vrací sklad a nastaví deductedFromStock=false; stornovaný doklad s
+  // deductedFromStock=true je historické storno, které zboží na sklad nevrátilo.
+  const stockDeductedCount = selectedInvoices.filter(
+    (i) => i.status === 'CANCELLED' && i.deductedFromStock
+  ).length;
 
   return (
     <div
@@ -312,13 +317,14 @@ export function InvoiceBulkDeleteModal({
           <div className="bg-amber-50 border border-amber-200 rounded-lg px-3 py-2 text-xs text-amber-900 space-y-1">
             {nonCancelledCount > 0 && (
               <p>
-                • Obsahuje <strong>{nonCancelledCount}</strong> nestornovaných dokladů.
+                • <strong>{nonCancelledCount}</strong> nestornovaných dokladů bude přeskočeno.
+                Smazat lze jen stornované doklady.
               </p>
             )}
             {stockDeductedCount > 0 && (
               <p>
-                • U <strong>{stockDeductedCount}</strong> dokladů došlo k vyskladnění (smazání
-                faktury nevrátí skladové pohyby zpět).
+                • U <strong>{stockDeductedCount}</strong> dokladů došlo k vyskladnění a storno
+                proběhlo dřív, než se zboží vracelo na sklad (smazání faktury skladové pohyby nevrátí).
               </p>
             )}
           </div>
@@ -351,12 +357,12 @@ export function InvoiceBulkDeleteModal({
           </button>
           <button
             type="button"
-            disabled={busy}
+            disabled={busy || deletableCount === 0}
             onClick={onConfirm}
             className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-white bg-red-600 hover:bg-red-700 rounded-lg disabled:opacity-60"
           >
             {busy && <Loader2 className="w-4 h-4 animate-spin" />}
-            Trvale smazat ({selectedInvoices.length})
+            Trvale smazat ({deletableCount})
           </button>
         </div>
       </div>

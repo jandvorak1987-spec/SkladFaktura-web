@@ -52,7 +52,7 @@ import {
   saveArchivedStockInDocument,
   type ArchivedStockInDocument,
 } from '../lib/stockInArchive';
-import type { ExtractedDeliveryNote, ExtractedLineItem, InventoryItem } from '../types';
+import type { ExtractedDeliveryNote, ExtractedLineItem, InventoryItem, StockMovement } from '../types';
 
 type InputMode = 'FILE' | 'TEXT' | 'CSV' | 'ARCHIVE';
 type ProcessingEngine = 'LOCAL' | 'GEMINI';
@@ -74,6 +74,80 @@ interface QueuedStockInDoc {
   rawText: string;
   method: LocalExtractionMethod | 'GEMINI' | 'CSV';
   note: ExtractedDeliveryNote;
+}
+
+interface DuplicateReceiptWarningItem {
+  docRef: string;
+  movementCount: number;
+  latestCreatedAt: StockMovement['createdAt'] | null;
+  supplierHint: string;
+}
+
+interface DuplicateReceiptConfirmState {
+  scope: 'ACTIVE' | 'ALL';
+  duplicates: DuplicateReceiptWarningItem[];
+}
+
+const GENERIC_RECEIPT_REFS = new Set([
+  '',
+  'příjemka',
+  'prijemka',
+  'ai příjemka',
+  'ai prijemka',
+  'ruční úprava',
+  'rucni uprava',
+]);
+
+const normalizeReceiptRefKey = (value: string) =>
+  (value || '').trim().toLowerCase().replace(/\s+/g, ' ');
+
+function findDuplicateReceiptMatch(
+  rawDocRef: string,
+  movements: StockMovement[]
+): DuplicateReceiptWarningItem | null {
+  const docRef = rawDocRef.trim();
+  const key = normalizeReceiptRefKey(docRef);
+  if (!key || GENERIC_RECEIPT_REFS.has(key)) return null;
+
+  const noteBoundaryRegex =
+    key.length >= 4 && /\d/.test(key)
+      ? new RegExp(`(?:^|[^a-z0-9])${key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:$|[^a-z0-9])`)
+      : null;
+
+  const matches = movements.filter((m) => {
+    if (m.movementType !== 'RECEIPT' || m.quantityDelta <= 0) return false;
+    if (normalizeReceiptRefKey(m.documentRef) === key) return true;
+    if (noteBoundaryRegex && m.note) {
+      return noteBoundaryRegex.test(normalizeReceiptRefKey(m.note));
+    }
+    return false;
+  });
+
+  if (matches.length === 0) return null;
+
+  let latestCreatedAt: StockMovement['createdAt'] | null = null;
+  let latestMs = -1;
+  let supplierHint = '';
+  for (const m of matches) {
+    const ms = timestampToMs(m.createdAt);
+    if (ms > latestMs) {
+      latestMs = ms;
+      latestCreatedAt = m.createdAt ?? null;
+    }
+    if (!supplierHint && m.note) {
+      const extracted = m.note.replace(/^Příjemka\s*[–-]\s*/i, '').trim();
+      if (extracted && extracted.toLowerCase() !== 'příjemka') {
+        supplierHint = extracted;
+      }
+    }
+  }
+
+  return {
+    docRef,
+    movementCount: matches.length,
+    latestCreatedAt,
+    supplierHint,
+  };
 }
 
 interface SmartStockInViewProps {
@@ -111,6 +185,7 @@ export function SmartStockInView({
   const [progressText, setProgressText] = useState('');
   const [committing, setCommitting] = useState(false);
   const [committingAll, setCommittingAll] = useState(false);
+  const [duplicateConfirm, setDuplicateConfirm] = useState<DuplicateReceiptConfirmState | null>(null);
   const [loadingRate, setLoadingRate] = useState(false);
   const [lastFilePayload, setLastFilePayload] = useState<{
     base64Data: string;
@@ -857,21 +932,8 @@ export function SmartStockInView({
     }
   };
 
-  const handleCommitActive = async () => {
+  const executeCommitActive = async () => {
     if (!workspace || !activeDoc) return;
-    const rawSelected = activeDoc.note.items.filter(
-      (i) => i.selected && i.name.trim() && i.quantity > 0
-    );
-    const selected = rawSelected.filter((i) => !isNonStockRecyclingFee(i.name, i.sku));
-    if (selected.length === 0) {
-      notify(
-        rawSelected.length > 0
-          ? 'Recyklační poplatek se na sklad nepřidává. Vyberte prosím skladové zboží.'
-          : 'Vyberte alespoň jednu platnou položku k naskladnění.',
-        'error'
-      );
-      return;
-    }
     setCommitting(true);
     try {
       const count = await commitBulkStockIn({
@@ -897,20 +959,44 @@ export function SmartStockInView({
       notify(err instanceof Error ? err.message : 'Hromadné naskladnění selhalo.', 'error');
     } finally {
       setCommitting(false);
+      setDuplicateConfirm(null);
     }
   };
 
-  const handleCommitAllQueued = async () => {
+  const handleCommitActive = async () => {
+    if (!workspace || !activeDoc) return;
+    const rawSelected = activeDoc.note.items.filter(
+      (i) => i.selected && i.name.trim() && i.quantity > 0
+    );
+    const selected = rawSelected.filter((i) => !isNonStockRecyclingFee(i.name, i.sku));
+    if (selected.length === 0) {
+      notify(
+        rawSelected.length > 0
+          ? 'Recyklační poplatek se na sklad nepřidává. Vyberte prosím skladové zboží.'
+          : 'Vyberte alespoň jednu platnou položku k naskladnění.',
+        'error'
+      );
+      return;
+    }
+
+    const docRef = activeDoc.note.documentNumber || activeDoc.fileName || '';
+    const dup = findDuplicateReceiptMatch(docRef, movements);
+    if (dup) {
+      setDuplicateConfirm({ scope: 'ACTIVE', duplicates: [dup] });
+      return;
+    }
+
+    await executeCommitActive();
+  };
+
+  const executeCommitAllQueued = async () => {
     if (!workspace || queuedDocs.length === 0) return;
     const validDocs = queuedDocs.filter((d) =>
       d.note.items.some(
         (i) => i.selected && i.name.trim() && i.quantity > 0 && !isNonStockRecyclingFee(i.name, i.sku)
       )
     );
-    if (validDocs.length === 0) {
-      notify('Žádný z nahraných dokladů neobsahuje platné skladové položky k naskladnění.', 'error');
-      return;
-    }
+    if (validDocs.length === 0) return;
 
     setCommittingAll(true);
     let totalItemsCommitted = 0;
@@ -965,7 +1051,40 @@ export function SmartStockInView({
       );
     } finally {
       setCommittingAll(false);
+      setDuplicateConfirm(null);
     }
+  };
+
+  const handleCommitAllQueued = async () => {
+    if (!workspace || queuedDocs.length === 0) return;
+    const validDocs = queuedDocs.filter((d) =>
+      d.note.items.some(
+        (i) => i.selected && i.name.trim() && i.quantity > 0 && !isNonStockRecyclingFee(i.name, i.sku)
+      )
+    );
+    if (validDocs.length === 0) {
+      notify('Žádný z nahraných dokladů neobsahuje platné skladové položky k naskladnění.', 'error');
+      return;
+    }
+
+    const seenKeys = new Set<string>();
+    const duplicates: DuplicateReceiptWarningItem[] = [];
+    for (const qDoc of validDocs) {
+      const docRef = qDoc.note.documentNumber || qDoc.fileName || '';
+      const key = normalizeReceiptRefKey(docRef);
+      if (seenKeys.has(key)) continue;
+      const dup = findDuplicateReceiptMatch(docRef, movements);
+      if (dup) {
+        seenKeys.add(key);
+        duplicates.push(dup);
+      }
+    }
+    if (duplicates.length > 0) {
+      setDuplicateConfirm({ scope: 'ALL', duplicates });
+      return;
+    }
+
+    await executeCommitAllQueued();
   };
 
   // Merge local IndexedDB archive + historical receipt documentRefs from Firestore movements
@@ -1991,6 +2110,89 @@ export function SmartStockInView({
             onNotify={notify}
           />
         </Suspense>
+      )}
+
+      {/* Duplicate receipt confirmation dialog */}
+      {duplicateConfirm && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4"
+          onClick={() => {
+            if (!committing && !committingAll) setDuplicateConfirm(null);
+          }}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="duplicate-receipt-dialog-title"
+            className="w-full max-w-lg bg-white border border-slate-200 rounded-xl p-6 space-y-4 shadow-xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start gap-2.5 text-amber-700">
+              <AlertTriangle className="w-5 h-5 shrink-0 mt-0.5" />
+              <div>
+                <h3 id="duplicate-receipt-dialog-title" className="text-base font-semibold text-slate-900">
+                  Možná dvojí příjemka
+                </h3>
+                <p className="text-sm text-slate-600 mt-1">
+                  {duplicateConfirm.duplicates.length === 1
+                    ? 'V historii skladových pohybů už existuje příjemka se stejným číslem dodacího dokladu.'
+                    : 'U některých dokladů ve frontě už v historii skladových pohybů existuje příjemka se stejným číslem.'}
+                </p>
+              </div>
+            </div>
+
+            <div className="border border-slate-200 rounded-lg divide-y divide-slate-100 max-h-64 overflow-y-auto">
+              {duplicateConfirm.duplicates.map((dup) => {
+                const countWord =
+                  dup.movementCount === 1
+                    ? 'pohyb'
+                    : dup.movementCount >= 2 && dup.movementCount <= 4
+                      ? 'pohyby'
+                      : 'pohybů';
+                return (
+                  <div key={dup.docRef} className="px-3.5 py-2.5 text-sm space-y-0.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-mono font-semibold text-slate-900">{dup.docRef}</span>
+                      <span className="text-xs text-slate-500 tabular-nums whitespace-nowrap">
+                        {dup.movementCount} {countWord}
+                      </span>
+                    </div>
+                    <div className="text-xs text-slate-500 flex flex-wrap gap-x-3 gap-y-0.5">
+                      {dup.latestCreatedAt && (
+                        <span>Naposledy: {formatTimestampCz(dup.latestCreatedAt)}</span>
+                      )}
+                      {dup.supplierHint && <span>{dup.supplierHint}</span>}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            <div className="pt-2 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={committing || committingAll}
+                onClick={() => setDuplicateConfirm(null)}
+                className="px-4 py-2 text-sm font-medium text-slate-600 hover:text-slate-900 disabled:opacity-60"
+              >
+                Zrušit
+              </button>
+              <button
+                type="button"
+                disabled={committing || committingAll}
+                onClick={() =>
+                  void (duplicateConfirm.scope === 'ALL'
+                    ? executeCommitAllQueued()
+                    : executeCommitActive())
+                }
+                className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-white bg-amber-600 hover:bg-amber-700 rounded-lg disabled:opacity-60"
+              >
+                {(committing || committingAll) && <Loader2 className="w-4 h-4 animate-spin" />}
+                Přesto naskladnit
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );
