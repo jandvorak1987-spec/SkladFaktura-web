@@ -42,6 +42,7 @@ import {
   UserPlus,
   X,
 } from 'lucide-react';
+import { apiFetch } from '../lib/apiFetch';
 import { useApp } from '../context/AppContext';
 import { QtyInput, parseQtyNumber } from './QtyInput';
 import { VatCheckPanel } from './VatCheckBadge';
@@ -971,7 +972,7 @@ export function InvoicesView({
     }
     setCnbBusy(true);
     try {
-      const resp = await fetch('/api/cnb-rates');
+      const resp = await apiFetch('/api/cnb-rates');
       const data = await resp.json();
       if (!resp.ok || !data?.rates?.[code]) {
         throw new Error(data?.error || `Kurz pro ${code} nebyl nalezen.`);

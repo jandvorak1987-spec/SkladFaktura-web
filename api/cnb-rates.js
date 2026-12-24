@@ -1,4 +1,5 @@
 import { TTL_CNB_RATES_MS, TtlCache } from '../server-lib/ttlCache.js';
+import { requireWorkspaceMember } from '../server-lib/apiAuth.js';
 
 const FALLBACK_RATES = {
   CZK: 1,
@@ -81,8 +82,10 @@ export default async function handler(req, res) {
     res.status(405).json({ error: 'Metoda není povolena.' });
     return;
   }
+  if (!(await requireWorkspaceMember(req, res, { endpoint: 'cnb-rates' }))) return;
 
   const data = await fetchCnbRates();
-  res.setHeader?.('Cache-Control', 'public, s-maxage=86400, stale-while-revalidate=3600');
+  // private: odpověď je za autentizací, nesmí ji cachovat sdílená CDN.
+  res.setHeader?.('Cache-Control', 'private, max-age=3600');
   res.status(200).json(data);
 }

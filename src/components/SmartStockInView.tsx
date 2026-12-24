@@ -21,6 +21,7 @@ import {
   X,
 } from 'lucide-react';
 import { QtyInput, parseQtyNumber } from './QtyInput';
+import { apiFetch } from '../lib/apiFetch';
 import { useApp } from '../context/AppContext';
 import {
   areNamesCompatible,
@@ -330,7 +331,7 @@ export function SmartStockInView({
     }
     setLoadingRate(true);
     try {
-      const res = await fetch('/api/cnb-rates');
+      const res = await apiFetch('/api/cnb-rates');
       const data = (await res.json()) as CnbRatesResponse;
       const rate = Number(data.rates?.[targetCurrency] || 0);
       if (rate > 0) {

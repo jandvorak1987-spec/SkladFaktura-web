@@ -2,6 +2,7 @@
 // with 30-day in-memory TTL cache and Promise.allSettled parallel batching (concurrency limit 5).
 
 import { TTL_NERX_CATEGORY_MS, TtlCache } from '../server-lib/ttlCache.js';
+import { requireWorkspaceMember } from '../server-lib/apiAuth.js';
 
 const COLOR_AND_NOISE_WORDS = new Set([
   'black', 'white', 'red', 'blue', 'green', 'pink', 'purple', 'brown', 'grey', 'gray',
@@ -332,8 +333,9 @@ export async function categorizeItemsViaNerxServer(rawItems) {
 
 export default async function handler(req, res) {
   if (req.method !== 'POST') {
-    return res.status(405).json({ error: 'Method Not Allowed' });
+    return res.status(405).json({ error: 'Metoda není povolena.' });
   }
+  if (!(await requireWorkspaceMember(req, res, { endpoint: 'nerx-categorize' }))) return;
 
   try {
     const rawItems = Array.isArray(req.body?.items) ? req.body.items : [];
@@ -343,7 +345,7 @@ export default async function handler(req, res) {
     }
     return res.status(200).json({ results });
   } catch (err) {
-    const msg = err instanceof Error ? err.message : 'neznámá chyba';
-    return res.status(500).json({ error: `Kategorizace přes Nerx.cz selhala: ${msg}` });
+    console.error('nerx-categorize selhal:', err);
+    return res.status(500).json({ error: 'Kategorizace přes Nerx.cz selhala. Zkuste to prosím znovu.' });
   }
 }

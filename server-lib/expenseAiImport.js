@@ -1,4 +1,5 @@
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import { validateAiDocumentInput } from './aiInputLimits.js';
 import {
   TTL_ARES_COMPANY_MS,
   TTL_CNB_RATES_MS,
@@ -184,7 +185,8 @@ async function generateWithFailover(ai, params) {
 export async function handleAiExpenseImportRequest(req, res) {
   const apiKey = findGeminiApiKey();
   if (!apiKey) {
-    res.status(500).json({ error: 'GEMINI_API_KEY není nakonfigurován na serveru.' });
+    console.error('ai-expense-import: chybí Gemini API klíč v prostředí serveru.');
+    res.status(500).json({ error: 'AI služba není na serveru nakonfigurována. Kontaktujte prosím správce.' });
     return;
   }
 
@@ -196,6 +198,11 @@ export async function handleAiExpenseImportRequest(req, res) {
 
   if (!rawText && (!base64Data || !mimeType)) {
     res.status(400).json({ error: 'Nahrajte fotku účtenky, PDF přijaté faktury nebo vložte text.' });
+    return;
+  }
+  const limitError = validateAiDocumentInput({ rawText, base64Data, mimeType, fileName });
+  if (limitError) {
+    res.status(limitError.status).json({ error: limitError.error });
     return;
   }
 
@@ -359,7 +366,7 @@ export async function handleAiExpenseImportRequest(req, res) {
       });
       return;
     }
-    const msg = err instanceof Error ? err.message : 'neznámá chyba';
-    res.status(500).json({ error: `AI vytěžení nákladového dokladu selhalo: ${msg}` });
+    console.error('ai-expense-import selhal:', err);
+    res.status(500).json({ error: 'AI vytěžení nákladového dokladu selhalo. Zkuste to prosím znovu.' });
   }
 }

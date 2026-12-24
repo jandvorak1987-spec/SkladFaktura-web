@@ -23,6 +23,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
+import { apiFetch } from '../lib/apiFetch';
 import { useApp } from '../context/AppContext';
 import {
   deleteExpenseAttachment,
@@ -635,7 +636,7 @@ export function ExpensesView({ initialFiles, onConsumeInitialFiles }: ExpensesVi
     const base64Data = await fileToBase64(file);
     const mimeType =
       file.type || (lower.endsWith('.pdf') ? 'application/pdf' : 'image/jpeg');
-    const resp = await fetch('/api/ai-expense-import', {
+    const resp = await apiFetch('/api/ai-expense-import', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({

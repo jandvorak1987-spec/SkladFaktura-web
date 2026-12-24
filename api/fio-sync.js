@@ -1,3 +1,5 @@
+import { requireWorkspaceMember } from '../server-lib/apiAuth.js';
+
 function round2(n) {
   return Math.round(n * 100) / 100;
 }
@@ -25,6 +27,7 @@ export default async function handler(req, res) {
     res.status(405).json({ error: 'Metoda není povolena.' });
     return;
   }
+  if (!(await requireWorkspaceMember(req, res, { endpoint: 'fio-sync' }))) return;
 
   const body = parseBody(req.body);
   const token = String(body.apiToken || '').trim();
@@ -104,7 +107,7 @@ export default async function handler(req, res) {
 
     res.status(200).json({ transactions });
   } catch (err) {
-    const msg = err instanceof Error ? err.message : 'síťová chyba';
-    res.status(502).json({ error: `Chyba spojení s Fio bankou: ${msg}` });
+    console.error('fio-sync: chyba spojení', err instanceof Error ? err.name : err);
+    res.status(502).json({ error: 'Chyba spojení s Fio bankou. Zkuste to prosím znovu.' });
   }
 }

@@ -338,11 +338,12 @@ export async function handleAresSearchRequest(req, res) {
 
   try {
     const result = await searchAresByName(q, city, limit);
-    res.setHeader('Cache-Control', 'public, max-age=3600');
+    // private: odpověď je za autentizací, nesmí ji cachovat sdílená CDN.
+    res.setHeader('Cache-Control', 'private, max-age=3600');
     res.json(result);
   } catch (err) {
-    const msg = err instanceof Error ? err.message : 'chyba vyhledávání';
-    res.status(502).json({ error: `Vyhledávání v ARES selhalo: ${msg}` });
+    console.error('ares-search selhal:', err);
+    res.status(502).json({ error: 'Vyhledávání v ARES selhalo. Zkuste to prosím znovu.' });
   }
 }
 
@@ -411,7 +412,8 @@ function findAddressBookMatches(clientsList, queryName, queryIco) {
 export async function handleAiInvoicePromptRequest(req, res) {
   const apiKey = findGeminiApiKey();
   if (!apiKey) {
-    res.status(500).json({ error: 'GEMINI_API_KEY není nakonfigurován na serveru.' });
+    console.error('ai-invoice-prompt: chybí Gemini API klíč v prostředí serveru.');
+    res.status(500).json({ error: 'AI služba není na serveru nakonfigurována. Kontaktujte prosím správce.' });
     return;
   }
 
@@ -734,6 +736,7 @@ export async function handleAiInvoicePromptRequest(req, res) {
       });
       return;
     }
-    res.status(500).json({ error: `AI příprava návrhu faktury selhala: ${rawMsg}` });
+    console.error('ai-invoice-prompt selhal:', err);
+    res.status(500).json({ error: 'AI příprava návrhu faktury selhala. Zkuste to prosím znovu.' });
   }
 }

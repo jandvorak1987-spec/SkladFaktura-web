@@ -26,6 +26,7 @@ import {
   handleFirestoreError,
   OperationType,
 } from '../lib/firebase';
+import { apiFetch, setApiWorkspaceId } from '../lib/apiFetch';
 import { ensureSharedWorkspace } from '../lib/firestoreService';
 import { mirrorWorkspaceMembers } from '../lib/workspaceMirror';
 import { loadLocalExpenses } from '../lib/expenseService';
@@ -216,6 +217,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       setEmailVerified(Boolean(firebaseUser?.emailVerified));
       setAuthReady(true);
       if (!firebaseUser) {
+        setApiWorkspaceId(null);
         setWorkspace(null);
         setTeamMembers([]);
         setCompanies([]);
@@ -245,6 +247,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     ensureSharedWorkspace(user)
       .then((ws) => {
         if (!active) return;
+        setApiWorkspaceId(ws.id);
         setWorkspace(ws);
         setWorkspaceLoading(false);
       })
@@ -261,6 +264,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   // 3. Real-time Firestore listeners synced 1:1 with Android app
   const workspaceId = workspace?.id || '';
+
+  useEffect(() => {
+    setApiWorkspaceId(workspaceId || null);
+  }, [workspaceId]);
 
   useEffect(() => {
     if (!authReady || !user || !userEmail || !emailVerified || !workspaceId) return;
@@ -636,12 +643,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const signOutUser = useCallback(async () => {
+    setApiWorkspaceId(null);
     await signOut(auth);
   }, []);
 
   const lookupAres = useCallback(async (ico: string): Promise<AresSubject> => {
     const clean = ico.replace(/\D/g, '');
-    const res = await fetch(`/api/ares/${encodeURIComponent(clean)}`);
+    const res = await apiFetch(`/api/ares/${encodeURIComponent(clean)}`);
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || 'Dotaz na ARES selhal.');
     return data as AresSubject;
@@ -654,7 +662,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       if (bankAccount && bankAccount.trim()) {
         params.set('account', bankAccount.trim());
       }
-      const res = await fetch(`/api/vat-check?${params.toString()}`);
+      const res = await apiFetch(`/api/vat-check?${params.toString()}`);
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Ověření DIČ v registrech ADIS / VIES selhalo.');
       return data as VatCheckResult;
@@ -664,7 +672,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   const fetchFioTransactions = useCallback(
     async (apiToken: string, daysBack = 30): Promise<ParsedBankTx[]> => {
-      const res = await fetch('/api/fio-sync', {
+      const res = await apiFetch('/api/fio-sync', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ apiToken, daysBack }),
@@ -683,7 +691,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       mimeType?: string;
       fileName?: string;
     }): Promise<ExtractedDeliveryNote> => {
-      const res = await fetch('/api/ai-stock-import', {
+      const res = await apiFetch('/api/ai-stock-import', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(params),

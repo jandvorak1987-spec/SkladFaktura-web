@@ -1,3 +1,4 @@
+import { apiFetch } from './apiFetch';
 import type { SaveExpenseInput } from './expenseService';
 import { round2, toIsoDate } from './format';
 import { extractFileLocally, type LocalExtractionMethod } from './localDocumentReader';
@@ -524,7 +525,7 @@ export async function extractExpenseLocally(
   // Enrich supplier name & DIČ from official ARES when Czech IČO is detected
   if (supplierIco.length === 8) {
     try {
-      const aresResp = await fetch(`/api/ares/${encodeURIComponent(supplierIco)}`);
+      const aresResp = await apiFetch(`/api/ares/${encodeURIComponent(supplierIco)}`);
       if (aresResp.ok) {
         const ares = (await aresResp.json()) as { name?: string; dic?: string };
         if (ares.name) supplierName = ares.name;

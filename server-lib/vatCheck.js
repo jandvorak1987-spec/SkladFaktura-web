@@ -118,7 +118,7 @@ async function queryCzechAdis(dic) {
       available: false,
       status: 'ERROR',
       publishedAccounts: [],
-      error: err instanceof Error ? err.message : 'Nepodařilo se spojit s ADIS MFČR',
+      error: 'Nepodařilo se spojit s ADIS MFČR.',
     };
   }
 }
@@ -180,7 +180,7 @@ async function queryEuVies(countryCode, vatNumber) {
     return {
       available: false,
       valid: null,
-      error: err instanceof Error ? err.message : 'Chyba spojení s EU VIES',
+      error: 'Chyba spojení s EU VIES.',
     };
   }
 }

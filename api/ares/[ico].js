@@ -1,4 +1,5 @@
 import { TTL_ARES_COMPANY_MS, TtlCache } from '../../server-lib/ttlCache.js';
+import { requireWorkspaceMember } from '../../server-lib/apiAuth.js';
 
 const aresCache = new TtlCache({ defaultTtlMs: TTL_ARES_COMPANY_MS, maxEntries: 2000 });
 const inFlightAres = new Map();
@@ -85,11 +86,11 @@ export async function lookupAresCompany(rawIco) {
       aresCache.set(normalizedIco, data, TTL_ARES_COMPANY_MS);
       return { ok: true, status: 200, data, cached: false };
     } catch (err) {
-      const message = err instanceof Error ? err.message : 'chyba sítě';
+      console.error('ARES: chyba spojení', err);
       return {
         ok: false,
         status: 502,
-        error: `Nepodařilo se spojit s databází ARES: ${message}`,
+        error: 'Nepodařilo se spojit s databází ARES. Zkuste to prosím znovu.',
       };
     } finally {
       inFlightAres.delete(normalizedIco);
@@ -105,6 +106,7 @@ export default async function handler(req, res) {
     res.status(405).json({ error: 'Metoda není povolena.' });
     return;
   }
+  if (!(await requireWorkspaceMember(req, res, { endpoint: 'ares-ico' }))) return;
 
   const rawQueryIco = req.query?.ico;
   let icoParam = Array.isArray(rawQueryIco) ? rawQueryIco[0] : rawQueryIco || '';
@@ -119,6 +121,7 @@ export default async function handler(req, res) {
     return;
   }
 
-  res.setHeader?.('Cache-Control', 'public, s-maxage=604800, stale-while-revalidate=86400');
+  // private: odpověď je za autentizací, nesmí ji cachovat sdílená CDN.
+  res.setHeader?.('Cache-Control', 'private, max-age=86400');
   res.status(200).json(result.data);
 }

@@ -2,6 +2,8 @@ import { GoogleGenAI, Type } from '@google/genai';
 import { fetchCnbRates } from './cnb-rates.js';
 import { lookupAresCompany } from './ares/[ico].js';
 import { extractCandidateSupplierIco, isNonStockRecyclingFee } from '../server-lib/ttlCache.js';
+import { requireWorkspaceMember } from '../server-lib/apiAuth.js';
+import { validateAiDocumentInput } from '../server-lib/aiInputLimits.js';
 
 // Strictly free-tier Gemini models only (zero paid models, no Google Search grounding)
 const PRIMARY_MODEL = 'gemini-4-hydrogen';
@@ -221,37 +223,13 @@ export default async function handler(req, res) {
     res.status(405).json({ error: 'Metoda není povolena.' });
     return;
   }
+  if (!(await requireWorkspaceMember(req, res, { endpoint: 'ai-stock-import' }))) return;
 
   try {
     const apiKey = findGeminiApiKey();
     if (!apiKey) {
-      const envName = process.env.VERCEL_ENV || process.env.NODE_ENV || 'production';
-      const swappedKeyValue = Object.keys(process.env).some((k) => k.trim().startsWith('AIza'));
-      if (swappedKeyValue) {
-        res.status(500).json({
-          error:
-            'Na Vercelu máš pravděpodobně prohozený Key a Value: do pole Key napiš GEMINI_API_KEY a samotný klíč (AIza...) vlož do pole Value. Poté dej Save a Deployments → Redeploy.',
-        });
-        return;
-      }
-
-      const candidateNames = Object.keys(process.env).filter(
-        (k) =>
-          /gemini|google|api|key/i.test(k) &&
-          !k.startsWith('VERCEL_') &&
-          !k.startsWith('AWS_') &&
-          !k.startsWith('NODE_') &&
-          !k.startsWith('NPM_') &&
-          !k.trim().startsWith('AIza')
-      );
-      const diag =
-        candidateNames.length > 0
-          ? ` (Nalezené podobné názvy proměnných: ${candidateNames.join(', ')})`
-          : ' (Na serveru zatím není uložena žádná proměnná s GEMINI / API_KEY.)';
-
-      res.status(500).json({
-        error: `GEMINI_API_KEY není nastaven v prostředí "${envName}" na Vercelu.${diag} Přidej jej v projektu SkladFaktura-web → Settings → Environment Variables (zaškrtnout Production i Preview → Save) a poté udělej Deployments → Redeploy.`,
-      });
+      console.error('ai-stock-import: chybí Gemini API klíč v prostředí serveru.');
+      res.status(500).json({ error: 'AI služba není na serveru nakonfigurována. Kontaktujte prosím správce.' });
       return;
     }
 
@@ -273,6 +251,11 @@ export default async function handler(req, res) {
 
     if (!rawText && (!base64Data || !mimeType)) {
       res.status(400).json({ error: 'Nahrajte soubor (foto/PDF) nebo vložte text dokladu.' });
+      return;
+    }
+    const limitError = validateAiDocumentInput({ rawText, base64Data, mimeType, fileName });
+    if (limitError) {
+      res.status(limitError.status).json({ error: limitError.error });
       return;
     }
 
@@ -441,7 +424,7 @@ export default async function handler(req, res) {
       });
       return;
     }
-    const message = err instanceof Error ? err.message : 'neznámá chyba';
-    res.status(500).json({ error: `AI zpracování dokladu selhalo: ${message}` });
+    console.error('ai-stock-import selhal:', err);
+    res.status(500).json({ error: 'AI zpracování dokladu selhalo. Zkuste to prosím znovu.' });
   }
 }

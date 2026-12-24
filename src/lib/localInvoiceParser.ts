@@ -1,3 +1,4 @@
+import { apiFetch } from './apiFetch';
 import { isNonStockRecyclingFee } from './bankParser';
 import { round2 } from './format';
 import type { ExtractedDeliveryNote, ExtractedLineItem } from '../types';
@@ -955,7 +956,7 @@ export async function applyLiveCnbRateToNote(
   let cnbRate = 1;
 
   try {
-    const resp = await fetch('/api/cnb-rates');
+    const resp = await apiFetch('/api/cnb-rates');
     if (resp.ok) {
       const data = (await resp.json()) as {
         date?: string;

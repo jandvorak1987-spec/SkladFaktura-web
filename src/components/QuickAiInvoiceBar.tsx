@@ -9,6 +9,7 @@ import {
   UserCheck,
   X,
 } from 'lucide-react';
+import { apiFetch } from '../lib/apiFetch';
 import { useApp } from '../context/AppContext';
 import { matchesFulltextQuery } from '../lib/priceBreakdown';
 import type { AiInvoiceDraft, AresClientCandidate } from '../types';
@@ -114,7 +115,7 @@ export function QuickAiInvoiceBar({
     setBusy(true);
     clearSelection();
     try {
-      const resp = await fetch('/api/ai-invoice-prompt', {
+      const resp = await apiFetch('/api/ai-invoice-prompt', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -194,7 +195,7 @@ export function QuickAiInvoiceBar({
     try {
       const params = new URLSearchParams({ q, limit: '12' });
       if (city) params.set('city', city);
-      const resp = await fetch(`/api/ares-search?${params.toString()}`);
+      const resp = await apiFetch(`/api/ares-search?${params.toString()}`);
       const data = await readJsonSafely<{
         totalCount?: number;
         items?: AresClientCandidate[];

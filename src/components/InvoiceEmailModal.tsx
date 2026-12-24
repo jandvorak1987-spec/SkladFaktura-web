@@ -20,6 +20,7 @@ import {
   getCompanyPalette,
   getDocumentTypeShortLabel,
 } from '../lib/format';
+import { apiFetch } from '../lib/apiFetch';
 import { recordInvoiceEmailAction } from '../lib/firestoreService';
 
 interface InvoiceEmailModalProps {
@@ -160,7 +161,7 @@ export function InvoiceEmailModal({
 
   useEffect(() => {
     let active = true;
-    fetch('/api/send-email')
+    apiFetch('/api/send-email')
       .then((r) => r.json())
       .then((data) => {
         if (active) setConfig(data as EmailConfigStatus);
@@ -208,7 +209,7 @@ export function InvoiceEmailModal({
 
       const html = buildClientHtmlPreview(invoice, company, body);
 
-      const res = await fetch('/api/send-email', {
+      const res = await apiFetch('/api/send-email', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

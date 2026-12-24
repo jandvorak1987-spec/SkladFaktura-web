@@ -1,3 +1,5 @@
+import { apiFetch } from './apiFetch';
+
 export interface NerxCategorizeInput {
   id: string;
   name: string;
@@ -73,7 +75,7 @@ export async function categorizeItemsViaNerx(
       const wave = chunks.slice(start, start + concurrency);
       const settled = await Promise.allSettled(
         wave.map(async (chunk) => {
-          const res = await fetch('/api/nerx-categorize', {
+          const res = await apiFetch('/api/nerx-categorize', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ items: chunk }),
