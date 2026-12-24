@@ -42,6 +42,7 @@ import {
   toIsoDate,
 } from '../lib/format';
 import { getMonthlyPackPreviewCounts } from '../lib/accountantPack';
+import { isTaxDocument } from '../lib/taxDocuments.ts';
 import {
   BACKUP_COLLECTIONS,
   BACKUP_COLLECTION_LABELS,
@@ -182,7 +183,7 @@ export function SettingsExportView() {
 
   const invoicesForPohoda = useMemo(() => {
     return companyInvoices.filter(
-      (i) => i.status !== 'CANCELLED' && (!onlyUnexported || !i.exportedToPohoda)
+      (i) => isTaxDocument(i) && (!onlyUnexported || !i.exportedToPohoda)
     );
   }, [companyInvoices, onlyUnexported]);
 

@@ -11,6 +11,7 @@ import {
 import type { CashbookEntry } from './pdfExport';
 import { listExpenseAttachments } from './expenseArchive';
 import { listArchivedStockInDocuments } from './stockInArchive';
+import { isTaxDocument, taxSign } from './taxDocuments.ts';
 import type { ZipEntryInput } from './zipBuilder';
 
 export interface MonthlyAccountantPackSummary {
@@ -55,6 +56,39 @@ export function getMonthKeyFromMs(ms: number): string {
   return `${y}-${m}`;
 }
 
+export function filterMonthTaxInvoices(
+  invoices: Invoice[],
+  companyId: string | null,
+  monthKey: string
+): Invoice[] {
+  return invoices
+    .filter(
+      (inv) =>
+        (!companyId || inv.companyId === companyId) &&
+        isTaxDocument(inv) &&
+        getMonthKeyFromDate(inv.taxDate || inv.issueDate) === monthKey
+    )
+    .sort((a, b) => (a.issueDate || '').localeCompare(b.issueDate || ''));
+}
+
+export function summarizeTaxInvoices(
+  invoices: Invoice[],
+  vatPayer: boolean
+): { totalRevenueWithVatCzk: number; totalOutputVatCzk: number } {
+  let totalRevenueWithVatCzk = 0;
+  let totalOutputVatCzk = 0;
+  for (const inv of invoices) {
+    if (!isTaxDocument(inv)) continue;
+    const fx = inv.currency && inv.currency !== 'CZK' ? inv.exchangeRate || 1 : 1;
+    const sign = taxSign(inv);
+    const effectiveVat = Boolean(vatPayer) && !inv.reverseCharge;
+    const calc = calculateInvoiceTotals(inv.items || [], effectiveVat);
+    totalRevenueWithVatCzk = round2(totalRevenueWithVatCzk + calc.totalWithVat * fx * sign);
+    totalOutputVatCzk = round2(totalOutputVatCzk + calc.totalVat * fx * sign);
+  }
+  return { totalRevenueWithVatCzk, totalOutputVatCzk };
+}
+
 export function getMonthlyPackPreviewCounts(params: {
   company: Company | null;
   monthKey: string;
@@ -63,12 +97,7 @@ export function getMonthlyPackPreviewCounts(params: {
   expenses?: Expense[];
 }) {
   const { company, monthKey, invoices, movements, expenses = [] } = params;
-  const companyInvoices = invoices.filter(
-    (inv) =>
-      (!company || inv.companyId === company.id) &&
-      inv.status !== 'CANCELLED' &&
-      getMonthKeyFromDate(inv.taxDate || inv.issueDate) === monthKey
-  );
+  const companyInvoices = filterMonthTaxInvoices(invoices, company ? company.id : null, monthKey);
   const monthExpenses = expenses.filter(
     (exp) =>
       (!company || exp.companyId === company.id) &&
@@ -132,29 +161,16 @@ export async function generateAndDownloadMonthlyAccountantPack(params: {
   ]);
   const entries: ZipEntryInput[] = [];
 
-  const monthInvoices = invoices
-    .filter(
-      (inv) =>
-        inv.companyId === company.id &&
-        inv.status !== 'CANCELLED' &&
-        getMonthKeyFromDate(inv.taxDate || inv.issueDate) === monthKey
-    )
-    .sort((a, b) => (a.issueDate || '').localeCompare(b.issueDate || ''));
+  const monthInvoices = filterMonthTaxInvoices(invoices, company.id, monthKey);
 
   const usedPdfNames = new Set<string>();
-  let totalRevenueWithVatCzk = 0;
-  let totalOutputVatCzk = 0;
+  const { totalRevenueWithVatCzk, totalOutputVatCzk } = summarizeTaxInvoices(
+    monthInvoices,
+    Boolean(company.vatPayer)
+  );
 
   // 1. Issued Invoices / Prodejky / Credit Notes as real A4 PDFs
   for (const inv of monthInvoices) {
-    const fx = inv.currency && inv.currency !== 'CZK' ? inv.exchangeRate || 1 : 1;
-    const isTaxDoc = !inv.documentType || inv.documentType === 'INVOICE' || inv.documentType === 'CREDIT_NOTE' || inv.documentType === 'SIMPLIFIED';
-    if (isTaxDoc) {
-      const effectiveVat = Boolean(company.vatPayer) && !inv.reverseCharge;
-      const calc = calculateInvoiceTotals(inv.items || [], effectiveVat);
-      totalRevenueWithVatCzk = round2(totalRevenueWithVatCzk + calc.totalWithVat * fx);
-      totalOutputVatCzk = round2(totalOutputVatCzk + calc.totalVat * fx);
-    }
 
     const typeTag = sanitizeFilePart(getDocumentTypeShortLabel(inv.documentType));
     const numTag = sanitizeFilePart(inv.invoiceNumber || inv.id);
@@ -442,6 +458,7 @@ export async function generateAndDownloadMonthlyAccountantPack(params: {
   ];
   const vatRows = monthInvoices.map((inv) => {
     const fx = inv.currency && inv.currency !== 'CZK' ? inv.exchangeRate || 1 : 1;
+    const sign = taxSign(inv);
     const effVat = Boolean(company.vatPayer) && !inv.reverseCharge;
     const calc = calculateInvoiceTotals(inv.items || [], effVat);
     const b21 = calc.breakdown.find((r) => r.rate === 21);
@@ -461,12 +478,12 @@ export async function generateAndDownloadMonthlyAccountantPack(params: {
       inv.status,
       inv.currency || 'CZK',
       fx,
-      round2((b21?.base || 0) * fx).toFixed(2),
-      round2((b21?.vat || 0) * fx).toFixed(2),
-      round2((b12?.base || 0) * fx).toFixed(2),
-      round2((b12?.vat || 0) * fx).toFixed(2),
-      round2((b0?.base || 0) * fx).toFixed(2),
-      round2(calc.totalWithVat * fx).toFixed(2),
+      round2((b21?.base || 0) * fx * sign).toFixed(2),
+      round2((b21?.vat || 0) * fx * sign).toFixed(2),
+      round2((b12?.base || 0) * fx * sign).toFixed(2),
+      round2((b12?.vat || 0) * fx * sign).toFixed(2),
+      round2((b0?.base || 0) * fx * sign).toFixed(2),
+      round2(calc.totalWithVat * fx * sign).toFixed(2),
       inv.reverseCharge ? 'ANO' : 'NE',
     ]
       .map(escCsv)

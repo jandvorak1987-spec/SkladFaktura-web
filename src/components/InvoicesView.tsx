@@ -258,12 +258,23 @@ function InvoiceDocumentPreview({
     .replace(/\s+/g, '')
     .toUpperCase();
 
+  const isPaidOrCancelled = invoice.status === 'PAID' || invoice.status === 'CANCELLED';
+  const safePaidAmount =
+    Number.isFinite(invoice.paidAmount) && invoice.paidAmount > 0 ? invoice.paidAmount : 0;
+  const outstandingAmount = round2(invoice.totalWithVat - safePaidAmount);
+  const isPartiallyPaid = !isPaidOrCancelled && safePaidAmount > 0 && outstandingAmount > 0;
   const isCashPayment = invoice.paymentMethod === 'CASH';
-  const allowQr = !isCashPayment && !isQuote && !isCreditNote && Boolean(resolvedIban);
+  const allowQr =
+    !isCashPayment &&
+    !isQuote &&
+    !isCreditNote &&
+    !isPaidOrCancelled &&
+    outstandingAmount > 0 &&
+    Boolean(resolvedIban);
   const spdPayload = allowQr
     ? buildCzechSpdQr({
         iban: resolvedIban,
-        amount: Math.max(0, invoice.totalWithVat - invoice.paidAmount) || invoice.totalWithVat,
+        amount: outstandingAmount,
         variableSymbol: invoice.variableSymbol || invoice.invoiceNumber.replace(/\D/g, ''),
         message: `${getDocumentTypeShortLabel(docType)} ${invoice.invoiceNumber}`,
         dueDate: invoice.dueDate,
@@ -576,14 +587,25 @@ function InvoiceDocumentPreview({
                 <LazyQRCodeSVG value={spdPayload} size={92} level="M" />
               </Suspense>
               <div className="text-[11px] text-slate-600 leading-tight">
-                <p className="font-semibold text-slate-900">QR Platba</p>
-                <p className="mt-0.5">Naskenujte v</p>
-                <p>mobilní bance</p>
+                <p className="font-semibold text-slate-900">
+                  {isPartiallyPaid ? 'QR doplatek' : 'QR Platba'}
+                </p>
+                {isPartiallyPaid ? (
+                  <p className="mt-0.5 tabular-nums">{formatCzk(outstandingAmount, currency)}</p>
+                ) : (
+                  <>
+                    <p className="mt-0.5">Naskenujte v</p>
+                    <p>mobilní bance</p>
+                  </>
+                )}
               </div>
             </div>
           ) : (
             !isCashPayment &&
-            !isCreditNote && (
+            !isCreditNote &&
+            !isQuote &&
+            !isPaidOrCancelled &&
+            outstandingAmount > 0 && (
               <div className="no-print text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2 max-w-[220px]">
                 Pro zobrazení <strong>QR Platby</strong> doplňte v <em>Nastavení → Firemní údaje</em>{' '}
                 číslo účtu (např. <span className="font-mono">123456789/2010</span>) nebo IBAN.

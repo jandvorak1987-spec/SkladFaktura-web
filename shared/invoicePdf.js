@@ -12,7 +12,7 @@
 import { PDFDocument, rgb } from 'pdf-lib';
 import fontkit from '@pdf-lib/fontkit';
 import QRCode from 'qrcode';
-import { buildCzechSpdQr, resolveSupplierPayment } from './czechPayment.js';
+import { buildCzechSpdQr, resolveQrPaymentAmount, resolveSupplierPayment } from './czechPayment.js';
 
 const PAGE_W = 595.28;
 const PAGE_H = 841.89;
@@ -267,12 +267,12 @@ export async function generateInvoicePdfBytes(invoice, company, paletteOverride,
   const title = getDocumentTypeTitle(docType, vatPayer);
   const variableSymbol = String(invoice.variableSymbol || String(invoice.invoiceNumber || '').replace(/\D/g, '') || '');
 
-  const allowQr = invoice.paymentMethod !== 'CASH' && !isQuote && !isCredit && Boolean(payment.supplierIban);
-  const outstanding = Math.max(0, round2(totalWithVat - num(invoice.paidAmount)));
-  const qrPayload = allowQr
+  const qrAmount = payment.supplierIban ? resolveQrPaymentAmount(invoice, totalWithVat) : null;
+  const isPartiallyPaid = qrAmount !== null && num(invoice.paidAmount) > 0;
+  const qrPayload = qrAmount !== null
     ? buildCzechSpdQr({
         iban: payment.supplierIban,
-        amount: outstanding || totalWithVat,
+        amount: qrAmount,
         variableSymbol,
         message: `${getDocumentTypeShortLabel(docType)} ${invoice.invoiceNumber || ''}`,
         dueDate: invoice.dueDate,
@@ -576,7 +576,7 @@ export async function generateInvoicePdfBytes(invoice, company, paletteOverride,
     if (qrPayload) {
       const qx = left0 + W - 12 - qrSize;
       drawQr(page, qrPayload, qx, y + 10, qrSize);
-      const qrLabel = 'QR Platba';
+      const qrLabel = isPartiallyPaid ? 'QR doplatek' : 'QR Platba';
       const labelW = textWidth(bold, qrLabel, 7);
       drawText(page, qrLabel, qx + Math.max(0, (qrSize - labelW) / 2), y + 12 + qrSize, 7, bold, INK);
     }

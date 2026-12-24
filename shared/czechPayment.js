@@ -79,3 +79,23 @@ export function resolveSupplierPayment(invoice, company) {
     supplierIban: supplierIban.slice(0, 64),
   };
 }
+
+/**
+ * Remaining amount to pay via QR Platba (SPAYD).
+ * Returns null when QR should NOT be printed: cash, quote, credit note,
+ * paid, cancelled, or zero/negative remaining balance.
+ */
+export function resolveQrPaymentAmount(invoice, totalWithVat) {
+  if (!invoice) return null;
+  const docType = invoice.documentType || 'INVOICE';
+  if (invoice.paymentMethod === 'CASH') return null;
+  if (docType === 'QUOTE' || docType === 'CREDIT_NOTE') return null;
+  if (invoice.status === 'PAID' || invoice.status === 'CANCELLED') return null;
+  const total = Number(totalWithVat);
+  if (!Number.isFinite(total)) return null;
+  const paidRaw = Number(invoice.paidAmount);
+  const safePaid = Number.isFinite(paidRaw) && paidRaw > 0 ? paidRaw : 0;
+  const diff = total - safePaid;
+  const remaining = diff === 0 ? 0 : Math.round((diff + Math.sign(diff) * 1e-10) * 100) / 100;
+  return remaining > 0 ? remaining : null;
+}

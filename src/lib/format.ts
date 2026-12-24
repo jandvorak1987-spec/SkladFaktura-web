@@ -12,7 +12,8 @@ import {
   type TeamMember,
   type Warehouse,
   type Workspace,
-} from '../types';
+} from '../types.ts';
+import { isTaxDocument, taxSign } from './taxDocuments.ts';
 
 const czkFormatter = new Intl.NumberFormat('cs-CZ', {
   minimumFractionDigits: 2,
@@ -803,7 +804,17 @@ export function generatePohodaDataPackXml(params: {
   let idx = 1;
 
   if (scope === 'INVOICES' || scope === 'BOTH') {
-    for (const inv of invoices.filter((i) => i.status !== 'CANCELLED')) {
+    for (const inv of invoices.filter((i) => isTaxDocument(i))) {
+      const sign = taxSign(inv);
+      const isRc = Boolean(inv.reverseCharge);
+      const currency = (inv.currency || 'CZK').trim().toUpperCase() || 'CZK';
+      const isForeignCurrency = currency !== 'CZK';
+      const rawRate = Number(inv.exchangeRate);
+      const hasValidRate = !isForeignCurrency || (Number.isFinite(rawRate) && rawRate > 0);
+      const fx = isForeignCurrency && hasValidRate ? rawRate : 1;
+      const effectiveVat = Boolean(company.vatPayer) && !isRc;
+      const totalsOrig = calculateInvoiceTotals(inv.items || [], effectiveVat);
+
       lines.push(`  <dat:dataPackItem id="INV-${idx++}" version="2.0">`);
       lines.push('    <inv:invoice version="2.0">');
       lines.push('      <inv:invoiceHeader>');
@@ -815,7 +826,7 @@ export function generatePohodaDataPackXml(params: {
       lines.push(`        <inv:date>${escXml(inv.issueDate)}</inv:date>`);
       if (inv.taxDate) lines.push(`        <inv:dateTax>${escXml(inv.taxDate)}</inv:dateTax>`);
       lines.push(`        <inv:dateDue>${escXml(inv.dueDate)}</inv:dateDue>`);
-      lines.push(`        <inv:text>Faktura ${escXml(inv.invoiceNumber)}</inv:text>`);
+      lines.push(`        <inv:text>${escXml(getDocumentTypeShortLabel(inv.documentType))} ${escXml(inv.invoiceNumber)}</inv:text>`);
       lines.push(`        <inv:paymentType><typ:paymentType>${mapPohodaPayment(inv.paymentMethod)}</typ:paymentType></inv:paymentType>`);
       lines.push('        <inv:myIdentity><typ:address>');
       lines.push(`          <typ:company>${escXml(inv.companyName)}</typ:company>`);
@@ -835,32 +846,36 @@ export function generatePohodaDataPackXml(params: {
       lines.push('        </typ:address></inv:partnerIdentity>');
       if (inv.note) lines.push(`        <inv:note>${escXml(inv.note)}</inv:note>`);
       lines.push('      </inv:invoiceHeader>');
-      const isRc = Boolean(inv.reverseCharge);
       lines.push('      <inv:invoiceDetail>');
       for (const line of inv.items) {
+        const signedUnitPrice = round2(sign * line.unitPrice);
         lines.push('        <inv:invoiceItem>');
         lines.push(`          <inv:text>${escXml(line.name)}</inv:text>`);
         lines.push(`          <inv:quantity>${line.quantity.toFixed(2)}</inv:quantity>`);
         lines.push(`          <inv:unit>${escXml(line.unit)}</inv:unit>`);
         lines.push(`          <inv:rateVAT>${isRc ? 'none' : mapPohodaVat(line.vatRate)}</inv:rateVAT>`);
-        lines.push(`          <inv:homeCurrency><typ:unitPrice>${line.unitPrice.toFixed(2)}</typ:unitPrice></inv:homeCurrency>`);
+        if (isForeignCurrency) {
+          lines.push(`          <inv:foreignCurrency><typ:unitPrice>${signedUnitPrice.toFixed(2)}</typ:unitPrice></inv:foreignCurrency>`);
+        } else {
+          lines.push(`          <inv:homeCurrency><typ:unitPrice>${signedUnitPrice.toFixed(2)}</typ:unitPrice></inv:homeCurrency>`);
+        }
         if (line.sku) lines.push(`          <inv:code>${escXml(line.sku)}</inv:code>`);
         lines.push('        </inv:invoiceItem>');
       }
       lines.push('      </inv:invoiceDetail>');
-      const priceNone = round2(
+      const priceNoneOrig = round2(
         inv.items
           .filter((i) => isRc || i.vatRate === 0)
           .reduce((s, i) => s + lineTotalWithoutVat(i), 0)
       );
-      const priceLow = isRc
+      const priceLowOrig = isRc
         ? 0
         : round2(
             inv.items
               .filter((i) => i.vatRate === 12)
               .reduce((s, i) => s + lineTotalWithoutVat(i), 0)
           );
-      const priceHigh = isRc
+      const priceHighOrig = isRc
         ? 0
         : round2(
             inv.items
@@ -868,11 +883,26 @@ export function generatePohodaDataPackXml(params: {
               .reduce((s, i) => s + lineTotalWithoutVat(i), 0)
           );
       lines.push('      <inv:invoiceSummary>');
-      lines.push('        <inv:homeCurrency>');
-      lines.push(`          <typ:priceNone>${priceNone.toFixed(2)}</typ:priceNone>`);
-      lines.push(`          <typ:priceLow>${priceLow.toFixed(2)}</typ:priceLow>`);
-      lines.push(`          <typ:priceHigh>${priceHigh.toFixed(2)}</typ:priceHigh>`);
-      lines.push('        </inv:homeCurrency>');
+      if (hasValidRate) {
+        const priceNoneCzk = round2(sign * priceNoneOrig * fx);
+        const priceLowCzk = round2(sign * priceLowOrig * fx);
+        const priceHighCzk = round2(sign * priceHighOrig * fx);
+        lines.push('        <inv:homeCurrency>');
+        lines.push(`          <typ:priceNone>${priceNoneCzk.toFixed(2)}</typ:priceNone>`);
+        lines.push(`          <typ:priceLow>${priceLowCzk.toFixed(2)}</typ:priceLow>`);
+        lines.push(`          <typ:priceHigh>${priceHighCzk.toFixed(2)}</typ:priceHigh>`);
+        lines.push('        </inv:homeCurrency>');
+      }
+      if (isForeignCurrency) {
+        lines.push('        <inv:foreignCurrency>');
+        lines.push(`          <typ:currency><typ:ids>${escXml(currency)}</typ:ids></typ:currency>`);
+        if (hasValidRate) {
+          lines.push(`          <typ:rate>${fx.toFixed(4)}</typ:rate>`);
+          lines.push('          <typ:amount>1</typ:amount>');
+        }
+        lines.push(`          <typ:priceSum>${round2(sign * totalsOrig.totalWithVat).toFixed(2)}</typ:priceSum>`);
+        lines.push('        </inv:foreignCurrency>');
+      }
       lines.push('      </inv:invoiceSummary>');
       lines.push('    </inv:invoice>');
       lines.push('  </dat:dataPackItem>');

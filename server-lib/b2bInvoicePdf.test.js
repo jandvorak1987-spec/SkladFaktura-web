@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
-import { PDFDocument } from 'pdf-lib';
-import { czechAccountToIban } from '../shared/czechPayment.js';
+import { PDFArray, PDFDocument, PDFName, PDFRawStream } from 'pdf-lib';
+import { inflateSync } from 'node:zlib';
+import { czechAccountToIban, resolveQrPaymentAmount } from '../shared/czechPayment.js';
 import { handleB2bWebhookRequest } from './b2bWebhook.js';
 
 const ORIGINAL_TOKEN = process.env.B2B_WEBHOOK_TOKEN;
@@ -312,4 +313,66 @@ test('a long invoice still produces a valid multi-page PDF', async () => {
   const bytes = await generateInvoicePdfBytes(invoice, companyFixture(), null, loadNodeInvoiceFonts());
   const doc = await PDFDocument.load(bytes);
   assert.ok(doc.getPageCount() >= 2);
+});
+
+test('resolveQrPaymentAmount handles unpaid, partial, paid, cancelled and excluded docs', () => {
+  assert.equal(resolveQrPaymentAmount(invoiceFixture({ status: 'ISSUED', paidAmount: 0 }), 121), 121);
+  assert.equal(resolveQrPaymentAmount(invoiceFixture({ status: 'ISSUED', paidAmount: 50 }), 121), 71);
+  assert.equal(resolveQrPaymentAmount(invoiceFixture({ status: 'ISSUED', paidAmount: 19.99 }), 100), 80.01);
+  assert.equal(resolveQrPaymentAmount(invoiceFixture({ status: 'ISSUED', paidAmount: 121 }), 121), null);
+  assert.equal(resolveQrPaymentAmount(invoiceFixture({ status: 'ISSUED', paidAmount: 200 }), 121), null);
+  assert.equal(resolveQrPaymentAmount(invoiceFixture({ status: 'PAID', paidAmount: 0 }), 121), null);
+  assert.equal(resolveQrPaymentAmount(invoiceFixture({ status: 'PAID', paidAmount: 121 }), 121), null);
+  assert.equal(resolveQrPaymentAmount(invoiceFixture({ status: 'CANCELLED', paidAmount: 0 }), 121), null);
+  assert.equal(resolveQrPaymentAmount(invoiceFixture({ documentType: 'CREDIT_NOTE', paidAmount: 0 }), 121), null);
+  assert.equal(resolveQrPaymentAmount(invoiceFixture({ documentType: 'QUOTE', paidAmount: 0 }), 121), null);
+  assert.equal(resolveQrPaymentAmount(invoiceFixture({ paymentMethod: 'CASH', paidAmount: 0 }), 121), null);
+  assert.equal(resolveQrPaymentAmount(invoiceFixture({ status: 'ISSUED', paidAmount: 0 }), 0), null);
+});
+
+function extractPageContentText(doc) {
+  const page = doc.getPage(0);
+  const contents = page.node.lookup(PDFName.of('Contents'));
+  const streams =
+    contents instanceof PDFArray
+      ? Array.from({ length: contents.size() }, (_, i) => doc.context.lookup(contents.get(i)))
+      : [contents];
+  return streams
+    .filter((s) => s instanceof PDFRawStream)
+    .map((s) => inflateSync(Buffer.from(s.contents)).toString('latin1'))
+    .join('\n');
+}
+
+function countRectangles(streamText) {
+  return (streamText.match(/\nh\nf\n/g) || []).length;
+}
+
+test('invoice PDF omits QR on paid and cancelled invoices and draws QR on unpaid/partial', async () => {
+  const { generateInvoicePdfBytes } = await import('../shared/invoicePdf.js');
+  const { loadNodeInvoiceFonts } = await import('../shared/loadNodeFonts.js');
+  const fonts = loadNodeInvoiceFonts();
+  const company = companyFixture();
+
+  const unpaidBytes = await generateInvoicePdfBytes(invoiceFixture({ status: 'ISSUED', paidAmount: 0 }), company, null, fonts);
+  const partialBytes = await generateInvoicePdfBytes(invoiceFixture({ status: 'ISSUED', paidAmount: 50 }), company, null, fonts);
+  const paidBytes = await generateInvoicePdfBytes(invoiceFixture({ status: 'PAID', paidAmount: 121 }), company, null, fonts);
+  const paidZeroBytes = await generateInvoicePdfBytes(invoiceFixture({ status: 'PAID', paidAmount: 0 }), company, null, fonts);
+  const fullyPaidIssuedBytes = await generateInvoicePdfBytes(invoiceFixture({ status: 'ISSUED', paidAmount: 121 }), company, null, fonts);
+  const cancelledBytes = await generateInvoicePdfBytes(invoiceFixture({ status: 'CANCELLED', paidAmount: 0 }), company, null, fonts);
+
+  const rects = async (bytes) => countRectangles(extractPageContentText(await PDFDocument.load(bytes)));
+  const unpaidRects = await rects(unpaidBytes);
+  const partialRects = await rects(partialBytes);
+  const paidRects = await rects(paidBytes);
+  const paidZeroRects = await rects(paidZeroBytes);
+  const fullyPaidIssuedRects = await rects(fullyPaidIssuedBytes);
+  const cancelledRects = await rects(cancelledBytes);
+
+  // QR matrix adds hundreds of small rectangles; paid/cancelled must have none of them.
+  assert.ok(unpaidRects > 200, `expected QR rectangles on unpaid PDF, got ${unpaidRects}`);
+  assert.ok(partialRects > 200, `expected QR rectangles on partially paid PDF, got ${partialRects}`);
+  assert.ok(paidRects < 50, `expected no QR rectangles on paid PDF, got ${paidRects}`);
+  assert.ok(paidZeroRects < 50, `expected no QR rectangles on paid (paidAmount=0) PDF, got ${paidZeroRects}`);
+  assert.ok(fullyPaidIssuedRects < 50, `expected no QR rectangles on fully paid ISSUED PDF, got ${fullyPaidIssuedRects}`);
+  assert.ok(cancelledRects < 50, `expected no QR rectangles on cancelled PDF, got ${cancelledRects}`);
 });

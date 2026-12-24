@@ -1,5 +1,6 @@
 import type { Company, Expense, Invoice } from '../types';
-import { calculateInvoiceTotals, lineTotalWithoutVat, round2, toIsoDate } from './format';
+import { calculateInvoiceTotals, lineTotalWithoutVat, round2, toIsoDate } from './format.ts';
+import { filterTaxDocuments, invoiceCzkRate, signedVatBreakdownCzk, taxSign } from './taxDocuments.ts';
 
 function escXml(str: string | number | undefined | null): string {
   return String(str ?? '')
@@ -442,26 +443,16 @@ export function generateEpoDphDp3Xml(params: {
   let dan5 = 0;
   let rcOutBase = 0;
 
-  for (const inv of issuedInvoices) {
-    if (inv.status === 'CANCELLED') continue;
-    const dt = inv.documentType || 'INVOICE';
-    if (dt === 'QUOTE' || dt === 'PROFORMA') continue;
-    const sign = dt === 'CREDIT_NOTE' ? -1 : 1;
-    const fx = inv.currency && inv.currency !== 'CZK' ? inv.exchangeRate || 1 : 1;
-
+  // Jen daňové doklady (faktura, prodejka, dobropis); součty z uložených hodnot dokladu.
+  for (const inv of filterTaxDocuments(issuedInvoices)) {
     if (inv.reverseCharge) {
-      rcOutBase += inv.totalWithoutVat * fx * sign;
+      rcOutBase += inv.totalWithoutVat * invoiceCzkRate(inv) * taxSign(inv);
     } else {
-      const calc = calculateInvoiceTotals(inv.items || [], Boolean(company.vatPayer));
-      for (const b of calc.breakdown) {
-        if (b.rate === 21) {
-          obrat23 += b.base * fx * sign;
-          dan23 += b.vat * fx * sign;
-        } else if (b.rate === 12) {
-          obrat5 += b.base * fx * sign;
-          dan5 += b.vat * fx * sign;
-        }
-      }
+      const b = signedVatBreakdownCzk(inv);
+      obrat23 += b.base21;
+      dan23 += b.vat21;
+      obrat5 += b.base12;
+      dan5 += b.vat12;
     }
   }
 
@@ -542,15 +533,17 @@ export function generateEpoDphKh1Xml(params: {
   let a5Zakl2 = 0;
   let a5Dan2 = 0;
 
+  // Součty A.4 + A.5 pro VetaC (obrat23 = ř. 40, obrat5 = ř. 41).
+  let a4Zakl1 = 0;
+  let a4Zakl2 = 0;
+
   let a1Row = 0;
   let a4Row = 0;
 
-  for (const inv of issuedInvoices) {
-    if (inv.status === 'CANCELLED') continue;
-    const dt = inv.documentType || 'INVOICE';
-    if (dt === 'QUOTE' || dt === 'PROFORMA') continue;
-    const sign = dt === 'CREDIT_NOTE' ? -1 : 1;
-    const fx = inv.currency && inv.currency !== 'CZK' ? inv.exchangeRate || 1 : 1;
+  // Jen daňové doklady (faktura, prodejka, dobropis); součty z uložených hodnot dokladu.
+  for (const inv of filterTaxDocuments(issuedInvoices)) {
+    const sign = taxSign(inv);
+    const fx = invoiceCzkRate(inv);
     const grossCzk = Math.abs(round2(inv.totalWithVat * fx));
     const clientCzDic = normalizeCzDicDigits(inv.clientDic);
     const duzpCz = isoToCzDate(inv.taxDate || inv.issueDate);
@@ -564,16 +557,16 @@ export function generateEpoDphKh1Xml(params: {
       continue;
     }
 
-    const calc = calculateInvoiceTotals(inv.items || [], Boolean(company.vatPayer));
-    const b21 = calc.breakdown.find((r) => r.rate === 21);
-    const b12 = calc.breakdown.find((r) => r.rate === 12);
-    const z1 = round2((b21?.base || 0) * fx * sign);
-    const d1 = round2((b21?.vat || 0) * fx * sign);
-    const z2 = round2((b12?.base || 0) * fx * sign);
-    const d2 = round2((b12?.vat || 0) * fx * sign);
+    const b = signedVatBreakdownCzk(inv);
+    const z1 = b.base21;
+    const d1 = b.vat21;
+    const z2 = b.base12;
+    const d2 = b.vat12;
 
     if (grossCzk > 10000 && clientCzDic) {
       a4Row++;
+      a4Zakl1 = round2(a4Zakl1 + z1);
+      a4Zakl2 = round2(a4Zakl2 + z2);
       vetaA4.push(
         `    <VetaA4 c_radku="${a4Row}" dic_odb="${escXml(clientCzDic)}" c_evid_dd="${escXml(inv.invoiceNumber)}" dppd="${duzpCz}" zakl_dane1="${z1.toFixed(2)}" dan1="${d1.toFixed(2)}" zakl_dane2="${z2.toFixed(2)}" dan2="${d2.toFixed(2)}" kod_rezim_pl="0" zdph_44="N"/>`
       );
@@ -590,6 +583,8 @@ export function generateEpoDphKh1Xml(params: {
   let b3Dan1 = 0;
   let b3Zakl2 = 0;
   let b3Dan2 = 0;
+  let b2Zakl1 = 0;
+  let b2Zakl2 = 0;
   let b2Row = 0;
 
   for (const exp of expenses) {
@@ -602,6 +597,8 @@ export function generateEpoDphKh1Xml(params: {
 
     if (grossCzk > 10000 && supCzDic) {
       b2Row++;
+      b2Zakl1 = round2(b2Zakl1 + b.base21);
+      b2Zakl2 = round2(b2Zakl2 + b.base12);
       vetaB2.push(
         `    <VetaB2 c_radku="${b2Row}" dic_dod="${escXml(supCzDic)}" c_evid_dd="${escXml(exp.documentNumber || exp.variableSymbol)}" dppd="${duzpCz}" zakl_dane1="${b.base21.toFixed(2)}" dan1="${b.vat21.toFixed(2)}" zakl_dane2="${b.base12.toFixed(2)}" dan2="${b.vat12.toFixed(2)}" pomer="N" zdph_44="N"/>`
       );
@@ -613,21 +610,12 @@ export function generateEpoDphKh1Xml(params: {
     }
   }
 
-  const totalOutBase21 = round2(
-    a5Zakl1 +
-      issuedInvoices
-        .filter((i) => i.status !== 'CANCELLED' && !i.reverseCharge)
-        .reduce((s, i) => {
-          const fx = i.currency && i.currency !== 'CZK' ? i.exchangeRate || 1 : 1;
-          const gross = Math.abs(round2(i.totalWithVat * fx));
-          if (gross <= 10000 || !normalizeCzDicDigits(i.clientDic)) return s;
-          const sign = i.documentType === 'CREDIT_NOTE' ? -1 : 1;
-          const b21 = calculateInvoiceTotals(i.items || [], Boolean(company.vatPayer)).breakdown.find(
-            (r) => r.rate === 21
-          );
-          return s + (b21?.base || 0) * fx * sign;
-        }, 0)
-  );
+  // VetaC: obrat23/obrat5 = A.4 + A.5 (bez nabídek, záloh a storen — filtr výše),
+  // pln23/pln5 = B.2 + B.3.
+  const obrat23 = round2(a4Zakl1 + a5Zakl1);
+  const obrat5 = round2(a4Zakl2 + a5Zakl2);
+  const pln23 = round2(b2Zakl1 + b3Zakl1);
+  const pln5 = round2(b2Zakl2 + b3Zakl2);
 
   return `<?xml version="1.0" encoding="UTF-8"?>
 <Pisemnost nazevSW="SkladFaktura" verzeSW="2.0">
@@ -639,7 +627,7 @@ ${vetaA4.join('\n')}
     <VetaA5 zakl_dane1="${a5Zakl1.toFixed(2)}" dan1="${a5Dan1.toFixed(2)}" zakl_dane2="${a5Zakl2.toFixed(2)}" dan2="${a5Dan2.toFixed(2)}"/>
 ${vetaB2.join('\n')}
     <VetaB3 zakl_dane1="${b3Zakl1.toFixed(2)}" dan1="${b3Dan1.toFixed(2)}" zakl_dane2="${b3Zakl2.toFixed(2)}" dan2="${b3Dan2.toFixed(2)}"/>
-    <VetaC obrat23="${Math.round(totalOutBase21)}" pln23="${Math.round(b3Zakl1)}"/>
+    <VetaC obrat23="${Math.round(obrat23)}" obrat5="${Math.round(obrat5)}" pln23="${Math.round(pln23)}" pln5="${Math.round(pln5)}"/>
   </DPHKH1>
 </Pisemnost>
 `;

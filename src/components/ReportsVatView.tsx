@@ -15,7 +15,6 @@ import {
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import {
-  calculateInvoiceTotals,
   computeInvoiceProfitStats,
   downloadTextFile,
   extractBrandFromProductName,
@@ -29,9 +28,15 @@ import {
   round2,
   toIsoDate,
 } from '../lib/format';
+import { filterTaxDocuments, signedVatBreakdownCzk, taxSign } from '../lib/taxDocuments';
 import type { Invoice } from '../types';
 
 type PeriodPreset = 'THIS_MONTH' | 'LAST_MONTH' | 'THIS_QUARTER' | 'THIS_YEAR' | 'ALL';
+
+/** EPO (DPHDP3 / DPHKH1) se podává za jeden měsíc nebo čtvrtletí. */
+const EPO_PERIODS: readonly PeriodPreset[] = ['THIS_MONTH', 'LAST_MONTH', 'THIS_QUARTER'];
+const EPO_PERIOD_REQUIRED_MESSAGE =
+  'EPO XML lze vytvořit jen za jeden měsíc nebo čtvrtletí. Vyberte období Tento měsíc, Minulý měsíc nebo Tento kvartál.';
 
 function getPeriodRange(preset: PeriodPreset): {
   from: string;
@@ -119,11 +124,8 @@ export function ReportsVatView() {
 
   // Tax documents (INVOICE + SIMPLIFIED + CREDIT_NOTE), excluding CANCELLED, QUOTE, PROFORMA
   const taxDocuments = useMemo(() => {
-    return invoices.filter((inv) => {
+    return filterTaxDocuments(invoices).filter((inv) => {
       if (activeCompany && inv.companyId !== activeCompany.id) return false;
-      if (inv.status === 'CANCELLED') return false;
-      const dt = inv.documentType || 'INVOICE';
-      if (dt === 'QUOTE' || dt === 'PROFORMA') return false;
       const refDate = inv.taxDate || inv.issueDate;
       return refDate >= range.from && refDate <= range.to;
     });
@@ -190,7 +192,7 @@ export function ReportsVatView() {
     }> = [];
 
     for (const inv of taxDocuments) {
-      const sign = inv.documentType === 'CREDIT_NOTE' ? -1 : 1;
+      const sign = taxSign(inv);
       const fx = getInvoiceCzkMultiplier(inv);
       const invNet = round2(inv.totalWithoutVat * fx * sign);
       const invVat = round2(inv.totalVat * fx * sign);
@@ -252,17 +254,19 @@ export function ReportsVatView() {
       if (invProfit.hasBelowCostItems) cStat.hasBelowCost = true;
       clientStats.set(clientKey, cStat);
 
-      const isVatDoc = inv.totalVat > 0 || (activeCompany?.vatPayer ?? true);
       if (inv.reverseCharge) {
         const rcBaseCzk = round2(inv.totalWithoutVat * fx * sign);
         vatBuckets.RC.base = round2(vatBuckets.RC.base + rcBaseCzk);
         vatBuckets.RC.total = round2(vatBuckets.RC.total + rcBaseCzk);
       } else {
-        const invBreakdown = calculateInvoiceTotals(inv.items || [], isVatDoc).breakdown;
-        for (const row of invBreakdown) {
-          const bucketKey = row.rate === 21 ? '21' : row.rate === 12 ? '12' : '0';
-          const baseCzk = round2(row.base * fx * sign);
-          const vatCzk = isVatDoc && row.rate > 0 ? round2(baseCzk * (row.rate / 100)) : 0;
+        // Rozpis z uložených součtů dokladu (ne podle aktuálního plátcovství firmy).
+        const b = signedVatBreakdownCzk(inv);
+        const rows: Array<[string, number, number]> = [
+          ['21', b.base21, b.vat21],
+          ['12', b.base12, b.vat12],
+          ['0', b.base0, 0],
+        ];
+        for (const [bucketKey, baseCzk, vatCzk] of rows) {
           vatBuckets[bucketKey].base = round2(vatBuckets[bucketKey].base + baseCzk);
           vatBuckets[bucketKey].vat = round2(vatBuckets[bucketKey].vat + vatCzk);
           vatBuckets[bucketKey].total = round2(vatBuckets[bucketKey].total + baseCzk + vatCzk);
@@ -371,7 +375,7 @@ export function ReportsVatView() {
     const header =
       'Cislo dokladu;Typ;DUZP;Vystaveno;Odberatel;ICO;DIC;Mena;Kurz;Zaklad CZK;DPH CZK;Celkem CZK;ReverseCharge;Stav';
     const rows = taxDocuments.map((inv) => {
-      const sign = inv.documentType === 'CREDIT_NOTE' ? -1 : 1;
+      const sign = taxSign(inv);
       const fx = getInvoiceCzkMultiplier(inv);
       const esc = (s: string) => `"${String(s || '').replace(/"/g, '""')}"`;
       return [
@@ -401,8 +405,14 @@ export function ReportsVatView() {
     notify('Podklad pro DPH a účetní (CSV) byl stažen.');
   };
 
+  const epoAllowed = EPO_PERIODS.includes(period);
+
   const handleExportEpoXml = async (kind: 'DPHDP3' | 'DPHKH1') => {
     if (!activeCompany) return;
+    if (!epoAllowed) {
+      notify(EPO_PERIOD_REQUIRED_MESSAGE, 'error');
+      return;
+    }
     try {
       const { generateEpoDphDp3Xml, generateEpoDphKh1Xml } = await import('../lib/isdocAndTaxXml');
       const [yStr, mStr] = range.monthKey.split('-');
@@ -634,12 +644,17 @@ export function ReportsVatView() {
               Cizoměnové doklady jsou přepočteny uloženým kurzem ČNB do CZK. Zahrnuje i nárok na
               odpočet DPH z {periodExpenses.length} přijatých nákladů v období.
             </p>
+            {!epoAllowed && (
+              <p className="text-xs text-amber-700 mt-1">{EPO_PERIOD_REQUIRED_MESSAGE}</p>
+            )}
           </div>
           <div className="flex flex-wrap items-center gap-2 shrink-0">
             <button
               type="button"
               onClick={() => handleExportEpoXml('DPHDP3')}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-800 bg-slate-100 hover:bg-slate-200 border border-slate-200 rounded-lg whitespace-nowrap"
+              disabled={!epoAllowed}
+              title={epoAllowed ? undefined : EPO_PERIOD_REQUIRED_MESSAGE}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-800 bg-slate-100 hover:bg-slate-200 border border-slate-200 rounded-lg whitespace-nowrap disabled:opacity-60 disabled:cursor-not-allowed disabled:hover:bg-slate-100"
             >
               <FileCode2 className="w-3.5 h-3.5" />
               EPO Přiznání DPH (DPHDP3)
@@ -647,7 +662,9 @@ export function ReportsVatView() {
             <button
               type="button"
               onClick={() => handleExportEpoXml('DPHKH1')}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-800 bg-slate-100 hover:bg-slate-200 border border-slate-200 rounded-lg whitespace-nowrap"
+              disabled={!epoAllowed}
+              title={epoAllowed ? undefined : EPO_PERIOD_REQUIRED_MESSAGE}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-800 bg-slate-100 hover:bg-slate-200 border border-slate-200 rounded-lg whitespace-nowrap disabled:opacity-60 disabled:cursor-not-allowed disabled:hover:bg-slate-100"
             >
               <FileCode2 className="w-3.5 h-3.5" />
               EPO Kontrolní hlášení (DPHKH1)
