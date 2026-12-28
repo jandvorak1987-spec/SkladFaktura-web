@@ -363,14 +363,14 @@ function InvoiceDocumentPreview({
               {invoice.items.map((item, idx) => (
                 <tr key={`${item.sku}-${idx}`}>
                   <td className="py-2.5 pr-3 text-slate-400 tabular-nums">{idx + 1}.</td>
-                  <td className="py-2.5 px-2 font-mono text-slate-600 whitespace-nowrap">
+                  <td className="py-2.5 print:py-1.5 px-2 font-mono text-slate-600 whitespace-nowrap">
                     {item.sku || '—'}
                   </td>
-                  <td className="py-2.5 px-2 font-medium text-slate-900">{item.name}</td>
-                  <td className="py-2.5 px-2 text-right font-semibold tabular-nums whitespace-nowrap">
+                  <td className="py-2.5 print:py-1.5 px-2 font-medium text-slate-900">{item.name}</td>
+                  <td className="py-2.5 print:py-1.5 px-2 text-right font-semibold tabular-nums whitespace-nowrap">
                     {formatQty(item.quantity)} {item.unit}
                   </td>
-                  <td className="py-2.5 pl-2 text-center">
+                  <td className="py-2.5 print:py-1.5 pl-2 text-center">
                     <span className="inline-block w-4 h-4 border border-slate-400 rounded-xs align-middle" />
                   </td>
                 </tr>
@@ -407,7 +407,7 @@ function InvoiceDocumentPreview({
   const docTitle = getDocumentTypeTitle(docType, vatPayer);
 
   const bodyContent = (
-    <div className="flex flex-col gap-6 text-slate-900 min-h-[245mm] print:min-h-[262mm]">
+    <div className="flex flex-col gap-6 print:gap-4 text-slate-900 min-h-[245mm] print:min-h-0">
       {/* Header */}
       {isBanner ? (
         <div
@@ -434,6 +434,12 @@ function InvoiceDocumentPreview({
             <p className="text-xs opacity-90 mt-1">
               {isQuote ? 'Platnost do' : 'Splatnost'} {formatDateCz(invoice.dueDate)} · VS{' '}
               {invoice.variableSymbol}
+            </p>
+            <p className="text-xs opacity-90 mt-0.5">
+              Datum vystavení {formatDateCz(invoice.issueDate)}
+              {vatPayer && !isQuote && !isProforma && invoice.taxDate
+                ? ` · DUZP ${formatDateCz(invoice.taxDate)}`
+                : ''}
             </p>
           </div>
         </div>
@@ -646,26 +652,26 @@ function InvoiceDocumentPreview({
           <tbody className="divide-y divide-slate-100">
             {invoice.items.map((item, idx) => (
               <tr key={`${item.sku}-${idx}`}>
-                <td className="py-2.5 pr-3">
+                <td className="py-2.5 print:py-1.5 pr-3">
                   <p className="font-medium text-slate-900">{item.name}</p>
                   {item.sku && <p className="text-[11px] font-mono text-slate-400">{item.sku}</p>}
                 </td>
-                <td className="py-2.5 px-2 text-right tabular-nums whitespace-nowrap">
+                <td className="py-2.5 print:py-1.5 px-2 text-right tabular-nums whitespace-nowrap">
                   {isCreditNote ? '−' : ''}
                   {formatQty(item.quantity)} {item.unit}
                 </td>
-                <td className="py-2.5 px-2 text-right tabular-nums whitespace-nowrap">
+                <td className="py-2.5 print:py-1.5 px-2 text-right tabular-nums whitespace-nowrap">
                   {formatCzk(item.unitPrice, currency)}
                 </td>
-                <td className="py-2.5 px-2 text-right tabular-nums whitespace-nowrap text-slate-500">
+                <td className="py-2.5 print:py-1.5 px-2 text-right tabular-nums whitespace-nowrap text-slate-500">
                   {item.discountPercent > 0 ? `${item.discountPercent} %` : '—'}
                 </td>
                 {showVatColumns && (
-                  <td className="py-2.5 px-2 text-right tabular-nums whitespace-nowrap text-slate-600">
+                  <td className="py-2.5 print:py-1.5 px-2 text-right tabular-nums whitespace-nowrap text-slate-600">
                     {item.vatRate} %
                   </td>
                 )}
-                <td className="py-2.5 pl-2 text-right font-semibold tabular-nums whitespace-nowrap">
+                <td className="py-2.5 print:py-1.5 pl-2 text-right font-semibold tabular-nums whitespace-nowrap">
                   {formatCzk(amountSign * lineTotalWithoutVat(item), currency)}
                 </td>
               </tr>
@@ -809,7 +815,7 @@ function InvoiceDocumentPreview({
 
   if (isSidebar) {
     return (
-      <div className="print-invoice bg-white border border-slate-200 rounded-xl overflow-hidden flex">
+      <div className="print-invoice bg-white border border-slate-200 rounded-xl overflow-hidden flex print:border-0 print:rounded-none">
         <div
           style={{ backgroundColor: palette.dark }}
           className="w-3 sm:w-5 shrink-0"
@@ -821,7 +827,7 @@ function InvoiceDocumentPreview({
   }
 
   return (
-    <div className="print-invoice bg-white border border-slate-200 rounded-xl p-6 sm:p-8">
+    <div className="print-invoice bg-white border border-slate-200 rounded-xl p-6 sm:p-8 print:border-0 print:rounded-none print:p-0">
       {bodyContent}
     </div>
   );

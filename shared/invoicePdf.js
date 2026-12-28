@@ -409,7 +409,7 @@ export async function generateInvoicePdfBytes(invoice, company, paletteOverride,
   const W = contentWidth();
 
   if (theme.banner) {
-    const bannerH = showFx ? 78 : 70;
+    const bannerH = showFx ? 96 : 88;
     drawRect(page, left0, y, W, bannerH, theme.primary);
     drawText(page, title, left0 + 14, y + 12, 8, bold, WHITE);
     drawText(page, `č. ${invoice.invoiceNumber || ''}`, left0 + 14, y + 26, 16, bold, WHITE);
@@ -426,6 +426,14 @@ export async function generateInvoicePdfBytes(invoice, company, paletteOverride,
       regular,
       WHITE
     );
+    // Datum vystavení (a DUZP) musí být na daňovém dokladu v každé šabloně,
+    // banner je dřív vůbec neobsahoval.
+    const dateParts = [`Datum vystavení ${formatDateCz(invoice.issueDate)}`];
+    if (vatPayer && !isQuote && !isProforma && invoice.taxDate) {
+      dateParts.push(`DUZP ${formatDateCz(invoice.taxDate)}`);
+    }
+    if (showFx) dateParts.push(`Kurz 1 ${currency} = ${fxRate} Kč`);
+    drawText(page, dateParts.join('   ·   '), left0 + 14, y + 64, 8, regular, WHITE);
     y += bannerH + 14;
   } else {
     const meta = [

@@ -383,6 +383,27 @@ html.dark {
     display: none !important;
   }
 
+  /* Faktura se má vejít na jednu A4: bez rámečku a vnitřního odsazení
+     náhledu, řádky tabulky se nelámou přes stránky a hlavička se opakuje. */
+  .print-invoice {
+    border: none !important;
+    border-radius: 0 !important;
+    padding: 0 !important;
+    box-shadow: none !important;
+  }
+
+  .print-invoice table {
+    page-break-inside: auto;
+  }
+
+  .print-invoice thead {
+    display: table-header-group;
+  }
+
+  .print-invoice tr {
+    page-break-inside: avoid;
+  }
+
   .print-only-container {
     position: static !important;
     inset: auto !important;
