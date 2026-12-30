@@ -277,7 +277,10 @@ service cloud.firestore {
     }
 
     function isValidInvoiceMemberUpdateKeys(changed) {
-      return changed.hasOnly(['status', 'paidAmount', 'paidDate', 'matchedTransactionId', 'updatedAt']) ||
+      // Storno (cancelInvoice) mění i deductedFromStock; bez něj transakce storna
+      // u dokladu odečteného ze skladu vždy skončí permission-denied.
+      return changed.hasOnly(['status', 'matchedTransactionId', 'deductedFromStock', 'updatedAt']) ||
+             changed.hasOnly(['status', 'paidAmount', 'paidDate', 'matchedTransactionId', 'updatedAt']) ||
              changed.hasOnly([
                'status', 'paidAmount', 'paidDate', 'matchedTransactionId',
                'paymentMethod', 'dueDate', 'invoiceTemplate', 'exportedToPohoda', 'note', 'updatedAt'
@@ -298,7 +301,7 @@ service cloud.firestore {
                'issueDate', 'taxDate', 'dueDate', 'paymentMethod', 'currency',
                'exchangeRate', 'documentLanguage', 'paymentLinkUrl',
                'totalWithoutVat', 'totalVat', 'totalWithVat', 'recyclingFeeTotal', 'exciseTaxAmount',
-               'legalNotice', 'note', 'invoiceTemplate', 'items', 'updatedAt'
+               'legalNotice', 'note', 'invoiceTemplate', 'items', 'deductedFromStock', 'updatedAt'
              ]);
     }
 
@@ -732,7 +735,12 @@ service cloud.firestore {
 
       // 7. Invoices (Terminal state lock on CANCELLED)
       match /invoices/{invoiceId} {
-        allow get: if hasVerifiedEmail() && isValidId(invoiceId) && userEmail() in existing().memberEmails;
+        // resource == null: kontrola existence deterministického ID před vystavením
+        // dokladu (transakce v createInvoice/editInvoice). Bez toho pravidla get
+        // neexistujícího dokladu vždy zamítnou a fakturu nejde uložit.
+        allow get: if hasVerifiedEmail() && isValidId(invoiceId) &&
+                      ((resource == null && isWorkspaceWriter(workspaceId)) ||
+                       userEmail() in existing().memberEmails);
         allow list: if hasVerifiedEmail() && userEmail() in existing().memberEmails;
 
         allow create: if isValidId(invoiceId) &&
